@@ -1,0 +1,146 @@
+# =========================
+# Secrets / local config
+# =========================
+.env
+.env.*
+!.env.example
+config.env
+config.env.*
+!config.env.example
+*.secrets.*
+*.key
+*.pem
+*.crt
+
+# =========================
+# Python
+# =========================
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.eggs/
+dist/
+build/
+pip-wheel-metadata/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.pyre/
+.pytype/
+.ruff_cache/
+.cache/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+.python-version
+
+# Jupyter / notebooks
+.ipynb_checkpoints/
+
+# =========================
+# Logs / runtime artifacts
+# =========================
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+
+# systemd / journal exports
+journalctl*.txt
+
+# =========================
+# SQLite + local databases
+# =========================
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# =========================
+# Captures / media artifacts
+# =========================
+# Face crops, enrollments, snapshots, recordings
+enrollments/
+captures/
+snapshots/
+recordings/
+media/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.mp4
+*.mov
+*.avi
+*.wav
+*.mp3
+*.flac
+
+# If you want to keep example assets, place them under:
+# contracts/messages/ or docs/assets/ (and commit only those)
+
+# =========================
+# Models / embeddings / caches
+# =========================
+embeddings/
+models/
+weights/
+checkpoints/
+*.onnx
+*.tflite
+*.pt
+*.pth
+*.bin
+
+# Ollama (if you ever run it locally)
+.ollama/
+
+# =========================
+# Node / web (if you add later)
+# =========================
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# =========================
+# OS / editor / IDE
+# =========================
+.DS_Store
+Thumbs.db
+desktop.ini
+
+.vscode/
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+
+.idea/
+*.iml
+
+# =========================
+# Deployment / local overrides
+# =========================
+deploy/**/local/
+deploy/**/overrides/
+*.service.local
+
+# =========================
+# Archives
+# =========================
+*.zip
+*.tar
+*.tar.gz
+*.tgz

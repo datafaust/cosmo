@@ -1,0 +1,16 @@
+[Unit]
+Description=Cosmo Vision Service (MediaPipe Face ID)
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cosmo
+WorkingDirectory=/home/cosmo/cosmo/services/cosmo-vision
+EnvironmentFile=/home/cosmo/cosmo/services/cosmo-vision/config.env
+ExecStart=/usr/bin/python3 /home/cosmo/cosmo/services/cosmo-vision/mp_face_detect_identify_rpicamvid.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

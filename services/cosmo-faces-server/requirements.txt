@@ -1,0 +1,20 @@
+# Cosmo (Windows server) - Face embeddings + identification service requirements
+# For: FastAPI /identify + /enroll endpoints, embedding generation, similarity search.
+# CPU-only stack (no GPU dependencies).
+
+fastapi>=0.110,<1
+uvicorn[standard]>=0.23,<1
+python-multipart>=0.0.9,<1   # required for UploadFile (multipart/form-data)
+
+numpy>=1.26,<3
+Pillow>=10,<12
+
+# Image pre/post-processing + optional server-side face detection/alignment
+opencv-python-headless>=4.9,<5
+
+# Embedding model inference (ArcFace-style ONNX, MobileFaceNet ONNX, etc.) - CPU
+onnxruntime>=1.16,<2
+
+# Optional but commonly useful
+pydantic>=2,<3
+python-dotenv>=1,<2

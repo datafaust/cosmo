@@ -1,0 +1,16 @@
+[Unit]
+Description=Cosmo Brain Service (Behavior Manager)
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cosmo
+WorkingDirectory=/home/cosmo/cosmo/services/cosmo-brain
+EnvironmentFile=/home/cosmo/cosmo/services/cosmo-brain/config.env
+ExecStart=/usr/bin/python3 /home/cosmo/cosmo/services/cosmo-brain/brain.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

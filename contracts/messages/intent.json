@@ -1,0 +1,8 @@
+{
+  "type": "SKILL",
+  "skill": "enroll_person",
+  "args": {
+    "target": "current_face"
+  },
+  "ts": 1767534117
+}
