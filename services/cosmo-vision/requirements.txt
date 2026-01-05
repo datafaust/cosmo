@@ -4,7 +4,7 @@
 # - OpenCV is NOT required for the current scripts (overlays are done with Pillow).
 # - Camera capture uses rpicam-vid (libcamera) which is installed via apt, not pip.
 
-mediapipe==0.10.31
+mediapipe
 numpy>=1.26,<3
 Pillow>=10,<12
 requests>=2.31,<3

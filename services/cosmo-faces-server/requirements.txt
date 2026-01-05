@@ -18,3 +18,4 @@ onnxruntime>=1.16,<2
 # Optional but commonly useful
 pydantic>=2,<3
 python-dotenv>=1,<2
+insightface
