@@ -6,6 +6,8 @@ import base64
 import asyncio
 import subprocess
 import tempfile
+import json
+import random
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Any
@@ -26,6 +28,13 @@ SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
     "You are a concise, helpful robot assistant. Keep replies short unless asked."
 )
+# Greetings (server-side phrase dictionary)
+# GREET_TEMPLATES_JSON = os.getenv(
+#     "GREET_TEMPLATES_JSON",
+#     '["Hi {name}.", "Hello {name}.", "Hey {name}, good to see you.", "What\'s up, {name}?", "Good to see you {name}."]'
+# )
+# GREET_FALLBACK_TEXT = os.getenv("GREET_FALLBACK_TEXT", "Hello there.")
+
 
 # Conversation tuning
 MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "12"))
@@ -49,6 +58,13 @@ TTS_RATE = int(os.getenv("TTS_RATE", "0"))        # SAPI rate: -10..10
 TTS_VOLUME = int(os.getenv("TTS_VOLUME", "100"))  # 0..100
 DEFAULT_VOICE_NAME = os.getenv("TTS_VOICE", "Microsoft Zira Desktop")
 
+# Greetings (server-side phrase dictionary)
+GREET_TEMPLATES_JSON = os.getenv(
+    "GREET_TEMPLATES_JSON",
+    '["Hi {name}.", "Hello {name}.", "Hey {name}, good to see you.", "What\'s up, {name}?", "Yo {name}."]'
+)
+GREET_FALLBACK_TEXT = os.getenv("GREET_FALLBACK_TEXT", "Hello there.")
+
 # =========================
 # Simple in-memory session store
 # =========================
@@ -65,7 +81,7 @@ tts_lock = asyncio.Lock()
 # =========================
 # Initialize app + engines
 # =========================
-app = FastAPI(title="Cosmo Robot Brain API (v1)", version="0.4.0")
+app = FastAPI(title="Cosmo Robot Brain API (v1)", version="0.5.0")
 
 whisper_model: Optional[WhisperModel] = None
 _TTS_PS1_PATH: Optional[Path] = None
@@ -73,7 +89,7 @@ _TTS_PS1_PATH: Optional[Path] = None
 
 @app.on_event("startup")
 def _startup():
-    global whisper_model, _TTS_PS1_PATH
+    global whisper_model, _TTS_PS1_PATH, _GREET_TEMPLATES
 
     whisper_model = WhisperModel(
         WHISPER_SIZE,
@@ -114,6 +130,9 @@ $tts.Dispose()
 
     _TTS_PS1_PATH = tmp_dir / "cosmo_tts.ps1"
     _TTS_PS1_PATH.write_text(ps1, encoding="utf-8")
+
+    # Load greeting templates once at startup (still env-driven)
+    _GREET_TEMPLATES = _load_greet_templates()
 
 
 # =========================
@@ -218,21 +237,18 @@ def _resolve_voice_name(voice_id: Optional[str]) -> str:
     if low in ("david", "d"):
         return "Microsoft David Desktop"
 
-    # If user passes the registry token, infer from it
     up = v.upper()
     if "ZIRA" in up:
         return "Microsoft Zira Desktop"
     if "DAVID" in up:
         return "Microsoft David Desktop"
 
-    # Otherwise assume it's a full voice name
     return v
 
 
 def tts_sapi_to_wav_bytes(text: str, voice_id: Optional[str]) -> bytes:
     """
     Generate a WAV via Windows SAPI (System.Speech) using PowerShell.
-    This runs in a separate process and is protected by a timeout, avoiding hangs.
     """
     if _TTS_PS1_PATH is None:
         raise RuntimeError("TTS script not initialized")
@@ -275,8 +291,7 @@ def tts_sapi_to_wav_bytes(text: str, voice_id: Optional[str]) -> bytes:
             timeout=TTS_TIMEOUT_SEC,
         )
 
-        data = wav_path.read_bytes()
-        return data
+        return wav_path.read_bytes()
 
     except subprocess.TimeoutExpired as e:
         raise HTTPException(status_code=504, detail=f"TTS timed out after {TTS_TIMEOUT_SEC}s") from e
@@ -297,9 +312,41 @@ def tts_sapi_to_wav_bytes(text: str, voice_id: Optional[str]) -> bytes:
 
 
 async def run_tts(text: str, voice_id: Optional[str]) -> bytes:
-    # Serialize so SAPI isn't hammered concurrently
     async with tts_lock:
         return await asyncio.to_thread(tts_sapi_to_wav_bytes, text, voice_id)
+
+
+def _load_greet_templates() -> List[str]:
+    """
+    Loads greeting templates from GREET_TEMPLATES_JSON (JSON array).
+    Templates may contain {name}. If not present, name will be appended.
+    """
+    try:
+        templates = json.loads(GREET_TEMPLATES_JSON)
+        if isinstance(templates, list):
+            templates = [str(t).strip() for t in templates if str(t).strip()]
+            if templates:
+                return templates
+    except Exception:
+        pass
+    return ["Hi {name}.", "Hello {name}.", "Hey {name}, good to see you."]
+
+
+_GREET_TEMPLATES: List[str] = _load_greet_templates()
+
+
+def make_random_greeting(name: Optional[str]) -> str:
+    name = (name or "").strip()
+    if not name:
+        return GREET_FALLBACK_TEXT
+
+    tmpl = random.choice(_GREET_TEMPLATES)
+    if "{name}" in tmpl:
+        return tmpl.format(name=name)
+
+    if tmpl.endswith(("!", ".", "?")):
+        return f"{tmpl[:-1]} {name}{tmpl[-1]}"
+    return f"{tmpl} {name}"
 
 
 # =========================
@@ -351,6 +398,44 @@ async def health():
         "tts_timeout_sec": TTS_TIMEOUT_SEC,
         "error": err,
     }
+
+
+@app.post("/tts")
+async def tts(
+    text: str = Form(...),
+    voice_id: Optional[str] = Form(None),
+):
+    txt = (text or "").strip()
+    if not txt:
+        raise HTTPException(status_code=400, detail="Empty text")
+
+    wav_bytes = await run_tts(txt, voice_id)
+
+    headers = {
+        "X-TTS-Text": _header_safe(txt),
+        "X-Voice-Id": _header_safe(_resolve_voice_name(voice_id), 64),
+    }
+    return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
+
+
+@app.post("/greet_tts")
+async def greet_tts(
+    name: str = Form(...),
+    voice_id: Optional[str] = Form(None),
+):
+    nm = (name or "").strip()
+    if not nm:
+        raise HTTPException(status_code=400, detail="Empty name")
+
+    greet_text = make_random_greeting(nm)
+    wav_bytes = await run_tts(greet_text, voice_id)
+
+    headers = {
+        "X-Greet-Text": _header_safe(greet_text),
+        "X-Name": _header_safe(nm, 64),
+        "X-Voice-Id": _header_safe(_resolve_voice_name(voice_id), 64),
+    }
+    return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
 
 
 @app.post("/converse")
@@ -424,27 +509,22 @@ async def converse_audio(
     session_id: str = Form("default"),
     voice_id: Optional[str] = Form(None),
 ):
-    # 1) Decode / normalize
     pcm16k = await decode_wav_16k_mono(audio)
 
-    # 2) STT
     transcript = await asyncio.to_thread(stt_transcribe, pcm16k)
     if not transcript:
         raise HTTPException(status_code=400, detail="No speech detected. Try a longer clip or speak closer.")
 
-    # 3) Session
     st = ensure_session(session_id)
     st.messages = trim_history(st.messages)
     st.messages.append({"role": "user", "content": transcript})
 
-    # 4) LLM
     chat_json = await ollama_chat(st.messages)
     assistant_text = (chat_json.get("message") or {}).get("content", "").strip() or "(no response)"
 
     st.messages.append({"role": "assistant", "content": assistant_text})
     st.messages = trim_history(st.messages)
 
-    # 5) TTS -> raw wav bytes
     wav_bytes = await run_tts(assistant_text, voice_id)
 
     headers = {
@@ -458,6 +538,7 @@ async def converse_audio(
 @app.post("/vision")
 async def vision_stub():
     raise HTTPException(status_code=501, detail="Vision endpoint not implemented yet (stub).")
+
 
 @app.post("/transcribe")
 async def transcribe(
@@ -476,29 +557,26 @@ async def transcribe(
         "timings_ms": {"decode": decode_ms, "stt": stt_ms, "total": decode_ms + stt_ms},
     }
 
+
 @app.post("/converse_text_audio")
 async def converse_text_audio(
     text: str = Form(...),
     session_id: str = Form("default"),
     voice_id: Optional[str] = Form(None),
 ):
-    # 1) session
     st = ensure_session(session_id)
     st.messages = trim_history(st.messages)
 
-    # 2) add user text
-    user_text = text.strip()
+    user_text = (text or "").strip()
     if not user_text:
         raise HTTPException(status_code=400, detail="Empty text")
     st.messages.append({"role": "user", "content": user_text})
 
-    # 3) LLM
     chat_json = await ollama_chat(st.messages)
     assistant_text = (chat_json.get("message") or {}).get("content", "").strip() or "(no response)"
     st.messages.append({"role": "assistant", "content": assistant_text})
     st.messages = trim_history(st.messages)
 
-    # 4) TTS
     wav_bytes = await run_tts(assistant_text, voice_id)
 
     headers = {
