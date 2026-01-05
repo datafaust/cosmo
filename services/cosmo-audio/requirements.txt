@@ -1,0 +1,29 @@
+# cosmo-audio (Pi) — requirements.txt
+# Install inside a venv: python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+
+# --- Core: MQTT + config ---
+paho-mqtt>=2.1.0
+python-dotenv>=1.0.0
+
+# --- Audio capture + buffering ---
+numpy>=1.24
+sounddevice>=0.4.6
+
+# --- Voice Activity Detection (VAD) ---
+webrtcvad>=2.0.10
+
+# --- HTTP client to call your Windows LLM server (and/or STT endpoint) ---
+requests>=2.31.0
+
+# --- Optional: save/load WAV cleanly (recommended) ---
+soundfile>=0.12.1
+
+# --- Optional: websocket support (only if your server streams over websockets) ---
+# websocket-client>=1.7.0
+
+# --- Optional STT choices (pick ONE; keep commented until you decide) ---
+# Option A: Vosk (lighter, works on Pi; accuracy varies)
+# vosk>=0.3.45
+#
+# Option B: faster-whisper (heavier; may be too slow on Pi 4 without optimization)
+# faster-whisper>=1.0.3
