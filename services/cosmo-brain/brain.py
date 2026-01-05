@@ -82,7 +82,7 @@ def main():
         "MQTT_HOST": os.getenv("MQTT_HOST", "127.0.0.1"),
         "MQTT_PORT": int(os.getenv("MQTT_PORT", "1883")),
         "SQLITE_PATH": os.getenv("SQLITE_PATH", "./cosmo_brain.db"),
-        "GREET_COOLDOWN_HOURS": float(os.getenv("GREET_COOLDOWN_HOURS", "8")),
+        "GREET_COOLDOWN_HOURS": float(os.getenv("GREET_COOLDOWN_HOURS", "0.0166667")),
         "PRESENCE_TIMEOUT_SECONDS": int(os.getenv("PRESENCE_TIMEOUT_SECONDS", "20")),
         "ALLOW_GREET_WHILE_LISTENING": getenv_bool("ALLOW_GREET_WHILE_LISTENING", False),
     }
