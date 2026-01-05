@@ -1,10 +1,33 @@
-# Cosmo (Raspberry Pi) - Face capture + detection client requirements
-# For: capture_face_crops_warmup.py and mp_face_detect_identify_rpicamvid.py
-# Notes:
-# - OpenCV is NOT required for the current scripts (overlays are done with Pillow).
-# - Camera capture uses rpicam-vid (libcamera) which is installed via apt, not pip.
-
-mediapipe
-numpy>=1.26,<3
-Pillow>=10,<12
-requests>=2.31,<3
+absl-py==2.3.1
+attrs==25.4.0
+certifi==2025.11.12
+cffi==2.0.0
+charset-normalizer==3.4.4
+contourpy==1.3.3
+cycler==0.12.1
+flatbuffers==25.12.19
+fonttools==4.61.1
+idna==3.11
+jax==0.7.1
+jaxlib==0.7.1
+kiwisolver==1.4.9
+matplotlib==3.10.8
+mediapipe==0.10.18
+ml-dtypes==0.5.4
+numpy==1.26.4
+opencv-contrib-python==4.11.0.86
+opt-einsum==3.4.0
+packaging==25.0
+pillow==12.1.0
+protobuf==4.25.8
+pycparser==2.23
+pyparsing==3.3.1
+python-dateutil==2.9.0.post0
+requests==2.32.5
+scipy==1.16.3
+sentencepiece==0.2.1
+six==1.17.0
+sounddevice==0.5.3
+urllib3==2.6.2
+paho-mqtt
+python-dotenv
