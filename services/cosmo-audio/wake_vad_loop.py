@@ -1,6 +1,23 @@
 #!/usr/bin/env python3
+"""
+cosmo-audio (v1)
+
+Wake + VAD loop:
+- Records short speech segments using arecord + WebRTC VAD
+- Sends audio to Windows server for STT (/transcribe)
+- If wake word present, sends text to LLM/TTS endpoint (/converse_text_audio)
+- Plays returned WAV via aplay
+
+This version supports config.env/.env (dotenv) so you can run with:
+  python wake_vad_loop.py
+…as long as LLM_SERVER_URL is set in config.env.
+
+CLI args still override env defaults.
+"""
+
 import argparse
 import collections
+import os
 import subprocess
 import time
 import wave
@@ -8,6 +25,28 @@ from pathlib import Path
 
 import requests
 import webrtcvad
+from dotenv import load_dotenv
+
+
+def _load_env():
+    # Load local service config first (same pattern as cosmo-brain)
+    for fn in ("config.env", ".env"):
+        if os.path.exists(fn):
+            load_dotenv(fn, override=False)
+
+
+def _env(name: str, default: str = "") -> str:
+    return (os.getenv(name, default) or "").strip()
+
+
+def _env_int(name: str, default: int) -> int:
+    v = _env(name, "")
+    if not v:
+        return default
+    try:
+        return int(v)
+    except ValueError:
+        return default
 
 
 def write_wav(path: Path, pcm_bytes: bytes, sample_rate: int = 16000):
@@ -18,8 +57,8 @@ def write_wav(path: Path, pcm_bytes: bytes, sample_rate: int = 16000):
         wf.writeframes(pcm_bytes)
 
 
-def transcribe(server: str, wav_path: Path) -> str:
-    url = server.rstrip("/") + "/transcribe"
+def transcribe(server: str, wav_path: Path, transcribe_path: str = "/transcribe") -> str:
+    url = server.rstrip("/") + transcribe_path
     with wav_path.open("rb") as f:
         files = {"audio": (wav_path.name, f, "audio/wav")}
         r = requests.post(url, files=files, timeout=(5, 120))
@@ -27,8 +66,15 @@ def transcribe(server: str, wav_path: Path) -> str:
     return (r.json().get("transcript") or "").strip()
 
 
-def converse_text_audio(server: str, text: str, out_wav: Path, session_id: str, voice_id: str):
-    url = server.rstrip("/") + "/converse_text_audio"
+def converse_text_audio(
+    server: str,
+    text: str,
+    out_wav: Path,
+    session_id: str,
+    voice_id: str,
+    converse_path: str = "/converse_text_audio",
+):
+    url = server.rstrip("/") + converse_path
     data = {"text": text, "session_id": session_id, "voice_id": voice_id}
     with requests.post(url, data=data, stream=True, timeout=(5, 180)) as r:
         if r.status_code != 200:
@@ -58,35 +104,82 @@ def extract_command_after_wake(transcript: str, wake_word: str) -> str | None:
       "hey cosmo, turn left" -> "turn left" (if 'cosmo' exists anywhere)
     """
     t = normalize(transcript)
-    w = wake_word.lower().strip()
+    w = (wake_word or "").lower().strip()
+
+    if not w:
+        # If wake word disabled/empty, treat entire transcript as command
+        return t
 
     if w not in t:
         return None
 
-    # take everything after first occurrence of wake word
     parts = t.split(w, 1)
     after = parts[1].strip(" ,.!?:;")
     return after if after else ""
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--server", required=True, help="http://<windows-ip>:8000")
-    ap.add_argument("--mic-device", default="plughw:3,0", help="arecord device (from arecord -l)")
-    ap.add_argument("--play-device", default=None, help="optional aplay device")
-    ap.add_argument("--session-id", default="default")
-    ap.add_argument("--voice-id", default="zira")
-    ap.add_argument("--wake-word", default="cosmo")
-    ap.add_argument("--sr", type=int, default=16000)
+def build_arg_parser() -> argparse.ArgumentParser:
+    _load_env()
 
-    # VAD tuning
-    ap.add_argument("--vad-mode", type=int, default=2, help="0-3 (3 most aggressive)")
-    ap.add_argument("--frame-ms", type=int, default=30, choices=[10, 20, 30])
-    ap.add_argument("--pre-roll-ms", type=int, default=300, help="keep a bit of audio before speech triggers")
-    ap.add_argument("--start-speech-ms", type=int, default=120, help="speech needed to trigger recording")
-    ap.add_argument("--end-silence-ms", type=int, default=800, help="silence needed to stop recording")
-    ap.add_argument("--cooldown-ms", type=int, default=250, help="pause after playback to avoid self-trigger")
+    ap = argparse.ArgumentParser()
+
+    # ---- server + endpoints ----
+    ap.add_argument(
+        "--server",
+        default=_env("LLM_SERVER_URL", ""),
+        help="LLM server base URL (defaults to LLM_SERVER_URL in config.env), e.g. http://<windows-ip>:8000",
+    )
+    ap.add_argument(
+        "--transcribe-path",
+        default=_env("LLM_TRANSCRIBE_PATH", "/transcribe"),
+        help="STT endpoint path (defaults to LLM_TRANSCRIBE_PATH)",
+    )
+    ap.add_argument(
+        "--converse-path",
+        default=_env("LLM_CONVERSE_TEXT_AUDIO_PATH", "/converse_text_audio"),
+        help="LLM+TTS endpoint path (defaults to LLM_CONVERSE_TEXT_AUDIO_PATH)",
+    )
+
+    # ---- devices ----
+    ap.add_argument(
+        "--mic-device",
+        default=_env("MIC_DEVICE", "plughw:3,0"),
+        help="arecord device (from arecord -l). Defaults to MIC_DEVICE",
+    )
+    ap.add_argument(
+        "--play-device",
+        default=_env("PLAY_DEVICE", "") or None,
+        help="optional aplay device. Defaults to PLAY_DEVICE (blank = default device)",
+    )
+
+    # ---- session / voice / wake ----
+    ap.add_argument("--session-id", default=_env("SESSION_ID", "default"))
+    ap.add_argument("--voice-id", default=_env("VOICE_ID", "zira"))
+    ap.add_argument("--wake-word", default=_env("WAKE_WORD", _env("WAKE_PHRASE", "cosmo")))
+    ap.add_argument("--sr", type=int, default=_env_int("SR", _env_int("SAMPLE_RATE", 16000)))
+
+    # ---- VAD tuning ----
+    ap.add_argument("--vad-mode", type=int, default=_env_int("VAD_MODE", _env_int("VAD_AGGRESSIVENESS", 2)),
+                    help="0-3 (3 most aggressive)")
+    ap.add_argument("--frame-ms", type=int, default=_env_int("FRAME_MS", 30), choices=[10, 20, 30])
+    ap.add_argument("--pre-roll-ms", type=int, default=_env_int("PRE_ROLL_MS", 300),
+                    help="keep a bit of audio before speech triggers")
+    ap.add_argument("--start-speech-ms", type=int, default=_env_int("START_SPEECH_MS", 120),
+                    help="speech needed to trigger recording")
+    ap.add_argument("--end-silence-ms", type=int, default=_env_int("END_SILENCE_MS", 800),
+                    help="silence needed to stop recording")
+    ap.add_argument("--cooldown-ms", type=int, default=_env_int("COOLDOWN_MS", 250),
+                    help="pause after playback to avoid self-trigger")
+
+    return ap
+
+
+def main():
+    ap = build_arg_parser()
     args = ap.parse_args()
+
+    if not args.server:
+        ap.error("Missing server. Set --server or define LLM_SERVER_URL in config.env")
 
     vad = webrtcvad.Vad(args.vad_mode)
 
@@ -103,6 +196,7 @@ def main():
     reply_wav = work / "reply.wav"
 
     print("\nCosmo wake+VAD loop running.")
+    print(f"Server: {args.server}")
     print(f"Wake word: '{args.wake_word}'")
     print("Speak naturally: 'Cosmo ...' then your command.\n")
 
@@ -156,11 +250,13 @@ def main():
 
                     # ask server STT
                     try:
-                        txt = transcribe(args.server, seg_wav)
+                        txt = transcribe(args.server, seg_wav, transcribe_path=args.transcribe_path)
                     except Exception as e:
                         print(f"[STT error] {e}")
                         collecting = False
                         speech_run = 0
+                        silence_run = 0
+                        chunk = bytearray()
                         continue
 
                     if txt:
@@ -170,13 +266,17 @@ def main():
                             pass
                         else:
                             if cmd == "":
-                                # woke up but no command; prompt user to speak again
                                 print("🟡 Wake word heard. Say your command after 'Cosmo'.")
                             else:
                                 print(f"🗣️  Command: {cmd}")
                                 try:
                                     converse_text_audio(
-                                        args.server, cmd, reply_wav, session_id=args.session_id, voice_id=args.voice_id
+                                        args.server,
+                                        cmd,
+                                        reply_wav,
+                                        session_id=args.session_id,
+                                        voice_id=args.voice_id,
+                                        converse_path=args.converse_path,
                                     )
                                     aplay(reply_wav, device=args.play_device)
                                     time.sleep(args.cooldown_ms / 1000.0)
