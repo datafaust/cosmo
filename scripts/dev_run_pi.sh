@@ -180,3 +180,5 @@ fi
 echo "[dev] All requested services launched."
 echo "[dev] Tip: in another terminal run: mosquitto_sub -t 'cosmo/#' -v"
 wait
+
+start_service "cosmo-hud" "services/cosmo-hud" "hud.py"

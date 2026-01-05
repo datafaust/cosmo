@@ -19,10 +19,6 @@ import requests
 import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
 
-# ---------------- MediaPipe ----------------
-mp_face = mp.solutions.face_detection
-detector = mp_face.FaceDetection(model_selection=0, min_detection_confidence=0.6)
-
 # ---------------- MJPEG parsing + decode ----------------
 SOI = b"\xff\xd8"
 EOI = b"\xff\xd9"
@@ -110,6 +106,52 @@ def iou(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> float:
     return inter / (area_a + area_b - inter + 1e-9)
 
 
+# ---------------- HUD poller (cosmo-hud) ----------------
+class HudPoller:
+    def __init__(self, url: str, hz: float = 5.0, max_lines: int = 12, timeout_s: float = 0.25):
+        self.url = url
+        self.period = 1.0 / float(hz) if hz > 0 else 0.2
+        self.max_lines = max_lines
+        self.timeout_s = timeout_s
+
+        self._lines: List[str] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True)
+        self._sess = requests.Session()
+
+    def start(self):
+        self._t.start()
+
+    def stop(self):
+        self._stop.set()
+        self._t.join(timeout=1.0)
+        try:
+            self._sess.close()
+        except Exception:
+            pass
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                r = self._sess.get(self.url, timeout=self.timeout_s)
+                if r.status_code == 200:
+                    data = r.json()
+                    lines = data.get("lines") or []
+                    with self._lock:
+                        self._lines = [str(x) for x in lines][: self.max_lines]
+            except Exception:
+                # silent fail; overlay will just show last good lines (or none)
+                pass
+
+            self._stop.wait(self.period)
+
+    def lines(self) -> List[str]:
+        with self._lock:
+            return list(self._lines)
+
+
+# ---------------- Track state ----------------
 @dataclass
 class Track:
     track_id: int
@@ -126,9 +168,10 @@ class Track:
     last_published_ts: float = 0.0
 
 
+# ---------------- Identify client ----------------
 class FaceClient:
     def __init__(self, identify_url: str, threshold: float = 0.40, timeout=(0.6, 1.2)):
-        self.identify_url = identify_url.rstrip("/")
+        self.identify_url = identify_url
         self.threshold = threshold
         self.timeout = timeout
         self.sess = requests.Session()
@@ -141,6 +184,7 @@ class FaceClient:
         return r.json()
 
 
+# ---------------- Preview server ----------------
 class FrameBuffer:
     def __init__(self):
         self.lock = threading.Lock()
@@ -172,7 +216,9 @@ def make_preview_handler(framebuf: FrameBuffer):
 <html>
   <head><meta charset="utf-8"><title>Cosmo Camera Preview</title></head>
   <body style="margin:0;background:#111;color:#ddd;font-family:sans-serif">
-    <div style="padding:10px">Cosmo Camera Preview (annotated)</div>
+    <div style="padding:10px">
+      Cosmo Camera Preview (annotated + HUD overlay)
+    </div>
     <img src="/stream.mjpg" style="max-width:100vw;max-height:90vh;display:block;margin:auto"/>
     <div style="padding:10px;font-size:12px;opacity:0.7">
       <a href="/stream.mjpg" style="color:#8cf">/stream.mjpg</a> |
@@ -238,38 +284,94 @@ def start_preview_server(framebuf: FrameBuffer, host: str, port: int):
     return server
 
 
-def draw_overlays(frame_rgb: np.ndarray, tracks: Dict[int, Track], now: float, ttl_s: float) -> np.ndarray:
+# ---------------- Drawing overlays (tracks + HUD) ----------------
+def _draw_text_block(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    lines: List[str],
+    *,
+    pad: int = 4,
+    line_gap: int = 2,
+    bg=(0, 0, 0),
+    fg=(255, 255, 255),
+):
+    """
+    Draw a simple multiline text box with a background rectangle.
+    Uses default PIL font (no external dependencies).
+    """
+    if not lines:
+        return
+
+    # measure
+    widths = []
+    heights = []
+    for ln in lines:
+        box = draw.textbbox((0, 0), ln)
+        widths.append(box[2] - box[0])
+        heights.append(box[3] - box[1])
+
+    w = max(widths) + 2 * pad
+    h = sum(heights) + (len(lines) - 1) * line_gap + 2 * pad
+
+    draw.rectangle([x, y, x + w, y + h], fill=bg)
+
+    yy = y + pad
+    for ln, hh in zip(lines, heights):
+        draw.text((x + pad, yy), ln, fill=fg)
+        yy += hh + line_gap
+
+
+def draw_preview_overlays(
+    frame_rgb: np.ndarray,
+    tracks: Dict[int, Track],
+    *,
+    now: float,
+    ttl_s: float,
+    draw_track_overlay: bool,
+    hud_lines: List[str],
+    draw_hud_overlay: bool,
+) -> np.ndarray:
     img = Image.fromarray(frame_rgb)
     draw = ImageDraw.Draw(img)
 
-    for tid, tr in tracks.items():
-        if (now - tr.last_seen) > ttl_s:
-            continue
+    # Track boxes/labels
+    if draw_track_overlay:
+        for tid, tr in tracks.items():
+            if (now - tr.last_seen) > ttl_s:
+                continue
 
-        x0, y0, x1, y1 = tr.bbox
-        draw.rectangle([x0, y0, x1, y1], outline=(0, 255, 0), width=2)
+            x0, y0, x1, y1 = tr.bbox
+            draw.rectangle([x0, y0, x1, y1], outline=(0, 255, 0), width=2)
 
-        name = tr.name if tr.name else "unknown"
-        score = tr.score
-        if score is not None and score >= 0:
-            label = f"{name} ({score:.2f}) id={tid}"
-        else:
-            label = f"{name} id={tid}"
+            name = tr.name if tr.name else "unknown"
+            score = tr.score
+            if score is not None and score >= 0:
+                label = f"{name} ({score:.2f}) id={tid}"
+            else:
+                label = f"{name} id={tid}"
 
-        text_w, text_h = draw.textbbox((0, 0), label)[2:]
-        pad = 3
-        tx0 = x0
-        ty0 = max(0, y0 - (text_h + 2 * pad))
-        tx1 = x0 + text_w + 2 * pad
-        ty1 = ty0 + text_h + 2 * pad
+            box = draw.textbbox((0, 0), label)
+            text_w = box[2] - box[0]
+            text_h = box[3] - box[1]
+            pad = 3
+            tx0 = x0
+            ty0 = max(0, y0 - (text_h + 2 * pad))
+            tx1 = x0 + text_w + 2 * pad
+            ty1 = ty0 + text_h + 2 * pad
 
-        draw.rectangle([tx0, ty0, tx1, ty1], fill=(0, 0, 0))
-        draw.text((tx0 + pad, ty0 + pad), label, fill=(255, 255, 255))
+            draw.rectangle([tx0, ty0, tx1, ty1], fill=(0, 0, 0))
+            draw.text((tx0 + pad, ty0 + pad), label, fill=(255, 255, 255))
+
+    # HUD overlay block (top-left)
+    if draw_hud_overlay and hud_lines:
+        _draw_text_block(draw, 10, 10, hud_lines[:12], bg=(0, 0, 0), fg=(255, 255, 255))
 
     return np.array(img)
 
 
-def mqtt_connect_from_env() -> tuple[mqtt.Client, dict]:
+# ---------------- MQTT helpers ----------------
+def mqtt_connect_from_env() -> Tuple[mqtt.Client, dict]:
     host = env_str("MQTT_HOST", "127.0.0.1")
     port = env_int("MQTT_PORT", 1883)
     user = env_str("MQTT_USERNAME", "")
@@ -283,16 +385,11 @@ def mqtt_connect_from_env() -> tuple[mqtt.Client, dict]:
     if user:
         client.username_pw_set(user, pw)
 
-    # Simple connect (local broker)
     client.connect(host, port, keepalive=30)
     client.loop_start()
 
-    cfg = {
-        "topic_ident": topic_ident,
-        "topic_lost": topic_lost,
-        "publish_interval": publish_interval,
-    }
-    print(f"[MQTT] connected to {host}:{port} topic_ident={topic_ident}")
+    cfg = {"topic_ident": topic_ident, "topic_lost": topic_lost, "publish_interval": publish_interval}
+    print(f"[MQTT] connected to {host}:{port} topic_ident={topic_ident} topic_lost={topic_lost}")
     return client, cfg
 
 
@@ -300,14 +397,13 @@ def mqtt_publish(client: mqtt.Client, topic: str, payload: dict):
     client.publish(topic, json.dumps(payload), qos=0, retain=False)
 
 
+# ---------------- URL resolution ----------------
 def resolve_identify_url(args) -> str:
-    # Preferred: faces-server-url (or FACES_SERVER_URL in config.env)
     if args.faces_server_url:
         base = args.faces_server_url.rstrip("/")
         path = args.identify_path if args.identify_path.startswith("/") else f"/{args.identify_path}"
         return f"{base}{path}"
 
-    # Back-compat
     if args.win_ip:
         path = args.identify_path if args.identify_path.startswith("/") else f"/{args.identify_path}"
         return f"http://{args.win_ip}:{args.port}{path}"
@@ -315,8 +411,22 @@ def resolve_identify_url(args) -> str:
     raise SystemExit("Set FACES_SERVER_URL in config.env or pass --faces-server-url (or legacy --win-ip).")
 
 
+def resolve_hud_url(args) -> str:
+    if args.hud_url:
+        return args.hud_url
+
+    # default based on envs commonly used by cosmo-hud
+    host = env_str("HUD_HTTP_HOST", "127.0.0.1")
+    port = env_int("HUD_HTTP_PORT", 8090)
+    path = env_str("HUD_LINES_PATH", "/hud/lines")
+    if not path.startswith("/"):
+        path = "/" + path
+    return f"http://{host}:{port}{path}"
+
+
+# ---------------- Main ----------------
 def main():
-    # Load config.env from the service working directory (dev_run/systemd will cd here)
+    # Load config.env from working directory (dev_run/systemd will cd here)
     load_dotenv("config.env", override=False)
 
     ap = argparse.ArgumentParser()
@@ -327,7 +437,7 @@ def main():
     ap.add_argument("--identify-path", default=env_str("FACES_IDENTIFY_PATH", "/identify"),
                     help="Identify endpoint path, default: /identify")
 
-    # Back-compat flags (optional)
+    # Back-compat
     ap.add_argument("--win-ip", default="", help="(legacy) Windows server IP (LAN)")
     ap.add_argument("--port", type=int, default=env_int("FACES_SERVER_PORT", 8008),
                     help="(legacy) Windows server port (default: 8008)")
@@ -335,13 +445,13 @@ def main():
     ap.add_argument("--threshold", type=float, default=env_float("IDENTIFY_THRESHOLD", 0.40),
                     help="Cosine similarity threshold")
 
-    # Camera params (defaults can be overridden via config.env)
+    # Camera params
     ap.add_argument("--width", type=int, default=env_int("WIDTH", 640))
     ap.add_argument("--height", type=int, default=env_int("HEIGHT", 480))
     ap.add_argument("--cam-fps", type=int, default=env_int("FPS", 15))
     ap.add_argument("--quality", type=int, default=env_int("JPEG_QUALITY", 80))
 
-    # Performance knobs
+    # Detection / tracking knobs
     ap.add_argument("--detect-every-n", type=int, default=env_int("DETECT_EVERY_N", 5),
                     help="Run MediaPipe detection every N frames")
     ap.add_argument("--identify-period", type=float, default=env_float("IDENTIFY_PERIOD", 1.0),
@@ -352,30 +462,46 @@ def main():
                     help="Hold last good name for this many seconds")
     ap.add_argument("--confirm-required", type=int, default=env_int("CONFIRM_REQUIRED", 2),
                     help="Require N known hits before latching name")
-
-    # Crop knobs
-    ap.add_argument("--pad-ratio", type=float, default=env_float("CROP_PAD_RATIO", 0.25),
-                    help="Padding around face bbox (0.25 recommended)")
     ap.add_argument("--min-face-px", type=int, default=env_int("MIN_FACE_SIZE_PX", 120),
                     help="Ignore tiny faces smaller than this bbox size")
+    ap.add_argument("--pad-ratio", type=float, default=env_float("CROP_PAD_RATIO", 0.25),
+                    help="Padding around face bbox (0.25 recommended)")
 
     # Preview
     ap.add_argument("--preview", action="store_true", help="Enable HTTP MJPEG preview server (OFF by default)")
     ap.add_argument("--preview-host", default=env_str("PREVIEW_HOST", "0.0.0.0"))
     ap.add_argument("--preview-port", type=int, default=env_int("PREVIEW_PORT", 8080))
     ap.add_argument("--preview-overlay", action=argparse.BooleanOptionalAction, default=True,
-                    help="Draw boxes/labels in preview (default: on)")
+                    help="Draw face boxes/labels in preview (default: on)")
     ap.add_argument("--preview-every-n", type=int, default=env_int("PREVIEW_EVERY_N", 1),
-                    help="Update preview every N frames (increase to reduce CPU, default: 1)")
+                    help="Update preview every N frames (default: 1)")
     ap.add_argument("--preview-quality", type=int, default=env_int("PREVIEW_QUALITY", 75),
                     help="JPEG quality for preview stream (default: 75)")
+
+    # HUD overlay
+    ap.add_argument("--hud-enable", action=argparse.BooleanOptionalAction, default=True,
+                    help="Overlay cosmo-hud lines on preview (default: on)")
+    ap.add_argument("--hud-url", default=env_str("HUD_URL", ""),
+                    help="HUD lines endpoint, e.g. http://127.0.0.1:8090/hud/lines")
+    ap.add_argument("--hud-hz", type=float, default=env_float("HUD_HZ", 5.0),
+                    help="HUD poll frequency (default 5 Hz)")
+    ap.add_argument("--hud-max-lines", type=int, default=env_int("HUD_MAX_LINES", 12),
+                    help="Max HUD lines to draw (default 12)")
 
     args = ap.parse_args()
 
     identify_url = resolve_identify_url(args)
-    client = FaceClient(identify_url, threshold=args.threshold)
+    face_client = FaceClient(identify_url, threshold=args.threshold)
 
     mqtt_client, mqtt_cfg = mqtt_connect_from_env()
+
+    # Start HUD poller only if preview is enabled (HUD overlay is for the preview)
+    hud_poller: Optional[HudPoller] = None
+    if args.preview and args.hud_enable:
+        hud_url = resolve_hud_url(args)
+        hud_poller = HudPoller(url=hud_url, hz=max(0.5, args.hud_hz), max_lines=args.hud_max_lines)
+        hud_poller.start()
+        print(f"[HUD] enabled url={hud_url} hz={args.hud_hz} max_lines={args.hud_max_lines}")
 
     cmd = [
         "rpicam-vid",
@@ -403,186 +529,200 @@ def main():
     next_id = 1
     frame_i = 0
 
-    try:
-        for frame_rgb, raw_jpg in mjpeg_frames(proc):
-            frame_i += 1
-            now = time.time()
+    # MediaPipe detector (context-managed to be safe)
+    mp_face = mp.solutions.face_detection
+    with mp_face.FaceDetection(model_selection=0, min_detection_confidence=0.6) as detector:
+        try:
+            for frame_rgb, raw_jpg in mjpeg_frames(proc):
+                frame_i += 1
+                now = time.time()
 
-            # --- Preview update (optionally annotated) ---
-            if args.preview and (frame_i % max(1, args.preview_every_n) == 0):
-                if args.preview_overlay:
-                    annotated_rgb = draw_overlays(frame_rgb, tracks, now=now, ttl_s=args.track_ttl)
-                    preview_jpg = encode_jpeg_bytes(annotated_rgb, quality=args.preview_quality)
-                else:
-                    preview_jpg = raw_jpg
-                framebuf.update(preview_jpg)
-
-            # --- Detection decimation ---
-            if args.detect_every_n > 1 and (frame_i % args.detect_every_n) != 0:
-                continue
-
-            h, w, _ = frame_rgb.shape
-            results = detector.process(frame_rgb)
-
-            # 1) collect detections
-            det_bboxes: List[Tuple[int, int, int, int, float]] = []
-            if results.detections:
-                for det in results.detections:
-                    bbox = det.location_data.relative_bounding_box
-                    x = int(bbox.xmin * w)
-                    y = int(bbox.ymin * h)
-                    bw = int(bbox.width * w)
-                    bh = int(bbox.height * h)
-                    det_score = float(det.score[0])
-
-                    if bw < args.min_face_px or bh < args.min_face_px:
-                        continue
-
-                    pad = int(args.pad_ratio * max(bw, bh))
-                    x0 = clamp(x - pad, 0, w - 1)
-                    y0 = clamp(y - pad, 0, h - 1)
-                    x1 = clamp(x + bw + pad, 0, w)
-                    y1 = clamp(y + bh + pad, 0, h)
-                    det_bboxes.append((x0, y0, x1, y1, det_score))
-
-            # 2) match detections to tracks
-            assigned = set()
-            det_to_track: List[Tuple[int, Tuple[int, int, int, int], float]] = []
-
-            for (x0, y0, x1, y1, det_score) in det_bboxes:
-                bb = (x0, y0, x1, y1)
-                best_tid = None
-                best_i = 0.0
-
-                for tid, tr in tracks.items():
-                    if tid in assigned:
-                        continue
-                    s = iou(bb, tr.bbox)
-                    if s > best_i:
-                        best_i = s
-                        best_tid = tid
-
-                if best_tid is not None and best_i >= 0.20:
-                    tr = tracks[best_tid]
-                    tr.bbox = bb
-                    tr.last_seen = now
-                    assigned.add(best_tid)
-                    det_to_track.append((best_tid, bb, det_score))
-                else:
-                    tid = next_id
-                    next_id += 1
-                    tracks[tid] = Track(track_id=tid, bbox=bb, last_seen=now, last_identify=0.0)
-                    assigned.add(tid)
-                    det_to_track.append((tid, bb, det_score))
-
-            # 3) drop stale tracks (+ publish face_lost if needed)
-            stale = [tid for tid, tr in tracks.items() if (now - tr.last_seen) > args.track_ttl]
-            for tid in stale:
-                tr = tracks.get(tid)
-                if tr and tr.last_published_name != "unknown":
-                    mqtt_publish(
-                        mqtt_client,
-                        mqtt_cfg["topic_lost"],
-                        {
-                            "person_id": tr.last_published_name,
-                            "track_id": tid,
-                            "last_seen_ts": int(tr.last_seen),
-                            "ts": int(now),
-                        },
-                    )
-                if tid in tracks:
-                    del tracks[tid]
-
-            # 4) identify per track periodically
-            for (tid, bb, det_score) in det_to_track:
-                tr = tracks.get(tid)
-                if not tr:
-                    continue
-
-                if (now - tr.last_identify) < args.identify_period:
-                    continue
-
-                x0, y0, x1, y1 = bb
-                crop = frame_rgb[y0:y1, x0:x1]
-                tr.last_identify = now
-
-                try:
-                    crop_jpg = encode_jpeg_bytes(crop, quality=85)
-                    resp = client.identify(tid, crop_jpg)
-
-                    if resp.get("is_known", False):
-                        tr.confirm_hits += 1
-                        tr.score = float(resp.get("score", -1.0))
-                        candidate = resp.get("name", "unknown")
-
-                        if tr.confirm_hits >= args.confirm_required:
-                            tr.name = candidate
-                            tr.last_good_name_time = now
-
-                            # Publish known identity (transition or periodic)
-                            if tr.name != "unknown":
-                                should_publish = (tr.name != tr.last_published_name)
-                                if mqtt_cfg["publish_interval"] > 0:
-                                    should_publish = should_publish or (
-                                        (now - tr.last_published_ts) >= mqtt_cfg["publish_interval"]
-                                    )
-
-                                if should_publish:
-                                    mqtt_publish(
-                                        mqtt_client,
-                                        mqtt_cfg["topic_ident"],
-                                        {
-                                            "person_id": tr.name,
-                                            "confidence": tr.score,
-                                            "track_id": tid,
-                                            "bbox": [x0, y0, x1, y1],
-                                            "ts": int(now),
-                                        },
-                                    )
-                                    tr.last_published_name = tr.name
-                                    tr.last_published_ts = now
-
+                # --- Preview update (annotated + HUD) ---
+                if args.preview and (frame_i % max(1, args.preview_every_n) == 0):
+                    hud_lines = hud_poller.lines() if hud_poller else []
+                    if args.preview_overlay or (args.hud_enable and hud_lines):
+                        annotated_rgb = draw_preview_overlays(
+                            frame_rgb,
+                            tracks,
+                            now=now,
+                            ttl_s=args.track_ttl,
+                            draw_track_overlay=args.preview_overlay,
+                            hud_lines=hud_lines,
+                            draw_hud_overlay=bool(args.hud_enable),
+                        )
+                        preview_jpg = encode_jpeg_bytes(annotated_rgb, quality=args.preview_quality)
                     else:
-                        tr.score = float(resp.get("score", -1.0))
+                        preview_jpg = raw_jpg
+                    framebuf.update(preview_jpg)
+
+                # --- Detection decimation ---
+                if args.detect_every_n > 1 and (frame_i % args.detect_every_n) != 0:
+                    continue
+
+                h, w, _ = frame_rgb.shape
+                results = detector.process(frame_rgb)
+
+                # 1) collect detections
+                det_bboxes: List[Tuple[int, int, int, int, float]] = []
+                if results.detections:
+                    for det in results.detections:
+                        bbox = det.location_data.relative_bounding_box
+                        x = int(bbox.xmin * w)
+                        y = int(bbox.ymin * h)
+                        bw = int(bbox.width * w)
+                        bh = int(bbox.height * h)
+                        det_score = float(det.score[0])
+
+                        if bw < args.min_face_px or bh < args.min_face_px:
+                            continue
+
+                        pad = int(args.pad_ratio * max(bw, bh))
+                        x0 = clamp(x - pad, 0, w - 1)
+                        y0 = clamp(y - pad, 0, h - 1)
+                        x1 = clamp(x + bw + pad, 0, w)
+                        y1 = clamp(y + bh + pad, 0, h)
+                        det_bboxes.append((x0, y0, x1, y1, det_score))
+
+                # 2) match detections to tracks
+                assigned = set()
+                det_to_track: List[Tuple[int, Tuple[int, int, int, int], float]] = []
+
+                for (x0, y0, x1, y1, det_score) in det_bboxes:
+                    bb = (x0, y0, x1, y1)
+                    best_tid = None
+                    best_i = 0.0
+
+                    for tid, tr in tracks.items():
+                        if tid in assigned:
+                            continue
+                        s = iou(bb, tr.bbox)
+                        if s > best_i:
+                            best_i = s
+                            best_tid = tid
+
+                    if best_tid is not None and best_i >= 0.20:
+                        tr = tracks[best_tid]
+                        tr.bbox = bb
+                        tr.last_seen = now
+                        assigned.add(best_tid)
+                        det_to_track.append((best_tid, bb, det_score))
+                    else:
+                        tid = next_id
+                        next_id += 1
+                        tracks[tid] = Track(track_id=tid, bbox=bb, last_seen=now, last_identify=0.0)
+                        assigned.add(tid)
+                        det_to_track.append((tid, bb, det_score))
+
+                # 3) drop stale tracks (+ publish face_lost if needed)
+                stale = [tid for tid, tr in tracks.items() if (now - tr.last_seen) > args.track_ttl]
+                for tid in stale:
+                    tr = tracks.get(tid)
+                    if tr and tr.last_published_name != "unknown":
+                        mqtt_publish(
+                            mqtt_client,
+                            mqtt_cfg["topic_lost"],
+                            {
+                                "person_id": tr.last_published_name,
+                                "track_id": tid,
+                                "last_seen_ts": int(tr.last_seen),
+                                "ts": int(now),
+                            },
+                        )
+                    if tid in tracks:
+                        del tracks[tid]
+
+                # 4) identify per track periodically
+                for (tid, bb, det_score) in det_to_track:
+                    tr = tracks.get(tid)
+                    if not tr:
+                        continue
+
+                    if (now - tr.last_identify) < args.identify_period:
+                        continue
+
+                    x0, y0, x1, y1 = bb
+                    crop = frame_rgb[y0:y1, x0:x1]
+                    tr.last_identify = now
+
+                    try:
+                        crop_jpg = encode_jpeg_bytes(crop, quality=85)
+                        resp = face_client.identify(tid, crop_jpg)
+
+                        if resp.get("is_known", False):
+                            tr.confirm_hits += 1
+                            tr.score = float(resp.get("score", -1.0))
+                            candidate = resp.get("name", "unknown")
+
+                            if tr.confirm_hits >= args.confirm_required:
+                                tr.name = candidate
+                                tr.last_good_name_time = now
+
+                                # Publish known identity (transition or periodic)
+                                if tr.name != "unknown":
+                                    should_publish = (tr.name != tr.last_published_name)
+                                    if mqtt_cfg["publish_interval"] > 0:
+                                        should_publish = should_publish or (
+                                            (now - tr.last_published_ts) >= mqtt_cfg["publish_interval"]
+                                        )
+
+                                    if should_publish:
+                                        mqtt_publish(
+                                            mqtt_client,
+                                            mqtt_cfg["topic_ident"],
+                                            {
+                                                "person_id": tr.name,
+                                                "confidence": tr.score,
+                                                "track_id": tid,
+                                                "bbox": [x0, y0, x1, y1],
+                                                "ts": int(now),
+                                            },
+                                        )
+                                        tr.last_published_name = tr.name
+                                        tr.last_published_ts = now
+                        else:
+                            tr.score = float(resp.get("score", -1.0))
+                            if (now - tr.last_good_name_time) > args.latch_hold:
+                                tr.name = "unknown"
+                                tr.confirm_hits = 0
+
+                    except Exception:
                         if (now - tr.last_good_name_time) > args.latch_hold:
                             tr.name = "unknown"
                             tr.confirm_hits = 0
 
+                # 5) print status
+                if not det_to_track:
+                    print("No face")
+                else:
+                    parts = []
+                    for tid, bb, det_score in det_to_track:
+                        tr = tracks.get(tid)
+                        label = tr.name if tr else "unknown"
+                        parts.append(f"id={tid} {label} (det={det_score:.2f})")
+                    print(" | ".join(parts))
+
+        except KeyboardInterrupt:
+            print("\nStopping...")
+
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
                 except Exception:
-                    if (now - tr.last_good_name_time) > args.latch_hold:
-                        tr.name = "unknown"
-                        tr.confirm_hits = 0
+                    proc.kill()
 
-            # 5) print status
-            if not det_to_track:
-                print("No face")
-            else:
-                parts = []
-                for tid, bb, det_score in det_to_track:
-                    tr = tracks.get(tid)
-                    label = tr.name if tr else "unknown"
-                    parts.append(f"id={tid} {label} (det={det_score:.2f})")
-                print(" | ".join(parts))
+            if preview_server is not None:
+                preview_server.shutdown()
 
-    except KeyboardInterrupt:
-        print("\nStopping...")
+            if hud_poller is not None:
+                hud_poller.stop()
 
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
             try:
-                proc.wait(timeout=2)
+                mqtt_client.loop_stop()
+                mqtt_client.disconnect()
             except Exception:
-                proc.kill()
-
-        if preview_server is not None:
-            preview_server.shutdown()
-
-        try:
-            mqtt_client.loop_stop()
-            mqtt_client.disconnect()
-        except Exception:
-            pass
+                pass
 
 
 if __name__ == "__main__":
