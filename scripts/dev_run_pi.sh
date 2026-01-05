@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Dev helper for Raspberry Pi
 # - Verifies mosquitto is active (starts it if possible)
-# - Starts cosmo-brain, cosmo-audio, cosmo-vision concurrently
+# - Starts cosmo-brain, cosmo-audio, cosmo-vision, cosmo-hud concurrently
 # - Uses each service's venv: <service>/.venv/bin/python (recommended)
 # - Ensures config.env exists (copies from config.env.example if missing)
 
@@ -14,6 +14,7 @@ echo "[dev] Repo root: ${ROOT}"
 : "${START_BRAIN:=1}"
 : "${START_AUDIO:=1}"
 : "${START_VISION:=1}"
+: "${START_HUD:=1}"
 
 # Optional vision preview flags (env-controlled)
 : "${VISION_PREVIEW:=0}"               # 1 to enable
@@ -177,8 +178,12 @@ else
   echo "[dev] cosmo-vision disabled (START_VISION=0)"
 fi
 
+if [[ "${START_HUD}" == "1" ]]; then
+  start_service "cosmo-hud" "services/cosmo-hud" "hud.py"
+else
+  echo "[dev] cosmo-hud disabled (START_HUD=0)"
+fi
+
 echo "[dev] All requested services launched."
 echo "[dev] Tip: in another terminal run: mosquitto_sub -t 'cosmo/#' -v"
 wait
-
-start_service "cosmo-hud" "services/cosmo-hud" "hud.py"
