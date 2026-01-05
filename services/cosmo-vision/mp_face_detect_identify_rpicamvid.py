@@ -1,11 +1,14 @@
+#!/usr/bin/env python3
 import argparse
-import subprocess
-import time
 import io
+import json
+import os
+import subprocess
 import threading
+import time
 from dataclasses import dataclass
-from typing import Dict, Optional, List, Tuple
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Dict, Optional, List, Tuple
 from urllib.parse import urlparse
 
 import numpy as np
@@ -13,23 +16,48 @@ from PIL import Image, ImageDraw
 import mediapipe as mp
 import requests
 
+import paho.mqtt.client as mqtt
+from dotenv import load_dotenv
+
 # ---------------- MediaPipe ----------------
 mp_face = mp.solutions.face_detection
 detector = mp_face.FaceDetection(model_selection=0, min_detection_confidence=0.6)
 
-def clamp(v, lo, hi):
-    return max(lo, min(hi, v))
-
 # ---------------- MJPEG parsing + decode ----------------
 SOI = b"\xff\xd8"
 EOI = b"\xff\xd9"
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def env_int(key: str, default: int) -> int:
+    v = os.getenv(key, "")
+    try:
+        return int(v) if v != "" else default
+    except Exception:
+        return default
+
+
+def env_float(key: str, default: float) -> float:
+    v = os.getenv(key, "")
+    try:
+        return float(v) if v != "" else default
+    except Exception:
+        return default
+
+
+def env_str(key: str, default: str) -> str:
+    v = os.getenv(key, "")
+    return v if v != "" else default
+
 
 def mjpeg_frames(proc, chunk_size=8192, max_buf_bytes=2_000_000):
     """
     Generator yielding (frame_rgb, jpg_bytes) from an MJPEG byte stream.
     """
     buf = bytearray()
-
     while True:
         chunk = proc.stdout.read(chunk_size)
         if not chunk:
@@ -57,15 +85,15 @@ def mjpeg_frames(proc, chunk_size=8192, max_buf_bytes=2_000_000):
             except Exception:
                 continue
 
-# ---------------- JPEG encode (no OpenCV) ----------------
+
 def encode_jpeg_bytes(rgb: np.ndarray, quality: int = 85) -> bytes:
     im = Image.fromarray(rgb)
     bio = io.BytesIO()
     im.save(bio, format="JPEG", quality=quality, optimize=True)
     return bio.getvalue()
 
-# ---------------- Simple tracking ----------------
-def iou(a: Tuple[int,int,int,int], b: Tuple[int,int,int,int]) -> float:
+
+def iou(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> float:
     ax0, ay0, ax1, ay1 = a
     bx0, by0, bx1, by1 = b
     ix0 = max(ax0, bx0)
@@ -81,10 +109,11 @@ def iou(a: Tuple[int,int,int,int], b: Tuple[int,int,int,int]) -> float:
     area_b = max(0, bx1 - bx0) * max(0, by1 - by0)
     return inter / (area_a + area_b - inter + 1e-9)
 
+
 @dataclass
 class Track:
     track_id: int
-    bbox: Tuple[int,int,int,int]
+    bbox: Tuple[int, int, int, int]
     last_seen: float
     last_identify: float
     name: str = "unknown"
@@ -92,7 +121,11 @@ class Track:
     last_good_name_time: float = 0.0
     confirm_hits: int = 0
 
-# ---------------- Server client ----------------
+    # MQTT publish state
+    last_published_name: str = "unknown"
+    last_published_ts: float = 0.0
+
+
 class FaceClient:
     def __init__(self, identify_url: str, threshold: float = 0.40, timeout=(0.6, 1.2)):
         self.identify_url = identify_url.rstrip("/")
@@ -107,7 +140,7 @@ class FaceClient:
         r.raise_for_status()
         return r.json()
 
-# ---------------- Optional Preview Server ----------------
+
 class FrameBuffer:
     def __init__(self):
         self.lock = threading.Lock()
@@ -126,6 +159,7 @@ class FrameBuffer:
             if self.seq == last_seq:
                 self.cond.wait(timeout=timeout)
             return self.jpg, self.seq
+
 
 def make_preview_handler(framebuf: FrameBuffer):
     class Handler(BaseHTTPRequestHandler):
@@ -196,18 +230,15 @@ def make_preview_handler(framebuf: FrameBuffer):
 
     return Handler
 
+
 def start_preview_server(framebuf: FrameBuffer, host: str, port: int):
     server = ThreadingHTTPServer((host, port), make_preview_handler(framebuf))
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     return server
 
-# ---------------- Overlay drawing ----------------
+
 def draw_overlays(frame_rgb: np.ndarray, tracks: Dict[int, Track], now: float, ttl_s: float) -> np.ndarray:
-    """
-    Draw bounding boxes + labels onto a copy of the frame.
-    Uses last known track bboxes/names (even if detection is decimated).
-    """
     img = Image.fromarray(frame_rgb)
     draw = ImageDraw.Draw(img)
 
@@ -216,10 +247,8 @@ def draw_overlays(frame_rgb: np.ndarray, tracks: Dict[int, Track], now: float, t
             continue
 
         x0, y0, x1, y1 = tr.bbox
-        # box
         draw.rectangle([x0, y0, x1, y1], outline=(0, 255, 0), width=2)
 
-        # label (name + score + id)
         name = tr.name if tr.name else "unknown"
         score = tr.score
         if score is not None and score >= 0:
@@ -227,7 +256,6 @@ def draw_overlays(frame_rgb: np.ndarray, tracks: Dict[int, Track], now: float, t
         else:
             label = f"{name} id={tid}"
 
-        # simple background banner for readability
         text_w, text_h = draw.textbbox((0, 0), label)[2:]
         pad = 3
         tx0 = x0
@@ -240,45 +268,114 @@ def draw_overlays(frame_rgb: np.ndarray, tracks: Dict[int, Track], now: float, t
 
     return np.array(img)
 
-# ---------------- Main ----------------
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--win-ip", required=True, help="Windows server IP (LAN), e.g. 192.168.1.50")
-    ap.add_argument("--port", type=int, default=8008, help="Windows server port (default: 8008)")
-    ap.add_argument("--threshold", type=float, default=0.40, help="Cosine similarity threshold")
 
-    # Camera params
-    ap.add_argument("--width", type=int, default=640)
-    ap.add_argument("--height", type=int, default=480)
-    ap.add_argument("--cam-fps", type=int, default=15)
-    ap.add_argument("--quality", type=int, default=80)
+def mqtt_connect_from_env() -> tuple[mqtt.Client, dict]:
+    host = env_str("MQTT_HOST", "127.0.0.1")
+    port = env_int("MQTT_PORT", 1883)
+    user = env_str("MQTT_USERNAME", "")
+    pw = env_str("MQTT_PASSWORD", "")
+
+    topic_ident = env_str("MQTT_TOPIC_FACE_IDENTIFIED", "cosmo/vision/face_identified")
+    topic_lost = env_str("MQTT_TOPIC_FACE_LOST", "cosmo/vision/face_lost")
+    publish_interval = env_float("PUBLISH_INTERVAL_SECONDS", 0.0)  # 0 => only transitions
+
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="cosmo-vision")
+    if user:
+        client.username_pw_set(user, pw)
+
+    # Simple connect (local broker)
+    client.connect(host, port, keepalive=30)
+    client.loop_start()
+
+    cfg = {
+        "topic_ident": topic_ident,
+        "topic_lost": topic_lost,
+        "publish_interval": publish_interval,
+    }
+    print(f"[MQTT] connected to {host}:{port} topic_ident={topic_ident}")
+    return client, cfg
+
+
+def mqtt_publish(client: mqtt.Client, topic: str, payload: dict):
+    client.publish(topic, json.dumps(payload), qos=0, retain=False)
+
+
+def resolve_identify_url(args) -> str:
+    # Preferred: faces-server-url (or FACES_SERVER_URL in config.env)
+    if args.faces_server_url:
+        base = args.faces_server_url.rstrip("/")
+        path = args.identify_path if args.identify_path.startswith("/") else f"/{args.identify_path}"
+        return f"{base}{path}"
+
+    # Back-compat
+    if args.win_ip:
+        path = args.identify_path if args.identify_path.startswith("/") else f"/{args.identify_path}"
+        return f"http://{args.win_ip}:{args.port}{path}"
+
+    raise SystemExit("Set FACES_SERVER_URL in config.env or pass --faces-server-url (or legacy --win-ip).")
+
+
+def main():
+    # Load config.env from the service working directory (dev_run/systemd will cd here)
+    load_dotenv("config.env", override=False)
+
+    ap = argparse.ArgumentParser()
+
+    # Faces server
+    ap.add_argument("--faces-server-url", default=env_str("FACES_SERVER_URL", ""),
+                    help="Faces server base URL, e.g. http://10.2.1.50:8001")
+    ap.add_argument("--identify-path", default=env_str("FACES_IDENTIFY_PATH", "/identify"),
+                    help="Identify endpoint path, default: /identify")
+
+    # Back-compat flags (optional)
+    ap.add_argument("--win-ip", default="", help="(legacy) Windows server IP (LAN)")
+    ap.add_argument("--port", type=int, default=env_int("FACES_SERVER_PORT", 8008),
+                    help="(legacy) Windows server port (default: 8008)")
+
+    ap.add_argument("--threshold", type=float, default=env_float("IDENTIFY_THRESHOLD", 0.40),
+                    help="Cosine similarity threshold")
+
+    # Camera params (defaults can be overridden via config.env)
+    ap.add_argument("--width", type=int, default=env_int("WIDTH", 640))
+    ap.add_argument("--height", type=int, default=env_int("HEIGHT", 480))
+    ap.add_argument("--cam-fps", type=int, default=env_int("FPS", 15))
+    ap.add_argument("--quality", type=int, default=env_int("JPEG_QUALITY", 80))
 
     # Performance knobs
-    ap.add_argument("--detect-every-n", type=int, default=5, help="Run MediaPipe detection every N frames")
-    ap.add_argument("--identify-period", type=float, default=1.0, help="Max identify calls per track per second")
-    ap.add_argument("--track-ttl", type=float, default=1.5, help="Drop track if not seen for this many seconds")
-    ap.add_argument("--latch-hold", type=float, default=2.5, help="Hold last good name for this many seconds")
-    ap.add_argument("--confirm-required", type=int, default=2, help="Require N known hits before latching name")
+    ap.add_argument("--detect-every-n", type=int, default=env_int("DETECT_EVERY_N", 5),
+                    help="Run MediaPipe detection every N frames")
+    ap.add_argument("--identify-period", type=float, default=env_float("IDENTIFY_PERIOD", 1.0),
+                    help="Max identify calls per track per second")
+    ap.add_argument("--track-ttl", type=float, default=env_float("TRACK_TTL", 1.5),
+                    help="Drop track if not seen for this many seconds")
+    ap.add_argument("--latch-hold", type=float, default=env_float("LATCH_HOLD", 2.5),
+                    help="Hold last good name for this many seconds")
+    ap.add_argument("--confirm-required", type=int, default=env_int("CONFIRM_REQUIRED", 2),
+                    help="Require N known hits before latching name")
 
     # Crop knobs
-    ap.add_argument("--pad-ratio", type=float, default=0.25, help="Padding around face bbox (0.25 recommended)")
-    ap.add_argument("--min-face-px", type=int, default=120, help="Ignore tiny faces smaller than this bbox size")
+    ap.add_argument("--pad-ratio", type=float, default=env_float("CROP_PAD_RATIO", 0.25),
+                    help="Padding around face bbox (0.25 recommended)")
+    ap.add_argument("--min-face-px", type=int, default=env_int("MIN_FACE_SIZE_PX", 120),
+                    help="Ignore tiny faces smaller than this bbox size")
 
     # Preview
     ap.add_argument("--preview", action="store_true", help="Enable HTTP MJPEG preview server (OFF by default)")
-    ap.add_argument("--preview-host", default="0.0.0.0")
-    ap.add_argument("--preview-port", type=int, default=8080)
+    ap.add_argument("--preview-host", default=env_str("PREVIEW_HOST", "0.0.0.0"))
+    ap.add_argument("--preview-port", type=int, default=env_int("PREVIEW_PORT", 8080))
     ap.add_argument("--preview-overlay", action=argparse.BooleanOptionalAction, default=True,
                     help="Draw boxes/labels in preview (default: on)")
-    ap.add_argument("--preview-every-n", type=int, default=1,
+    ap.add_argument("--preview-every-n", type=int, default=env_int("PREVIEW_EVERY_N", 1),
                     help="Update preview every N frames (increase to reduce CPU, default: 1)")
-    ap.add_argument("--preview-quality", type=int, default=75,
+    ap.add_argument("--preview-quality", type=int, default=env_int("PREVIEW_QUALITY", 75),
                     help="JPEG quality for preview stream (default: 75)")
 
     args = ap.parse_args()
 
-    identify_url = f"http://{args.win_ip}:{args.port}/identify"
+    identify_url = resolve_identify_url(args)
     client = FaceClient(identify_url, threshold=args.threshold)
+
+    mqtt_client, mqtt_cfg = mqtt_connect_from_env()
 
     cmd = [
         "rpicam-vid",
@@ -298,7 +395,8 @@ def main():
         preview_server = start_preview_server(framebuf, args.preview_host, args.preview_port)
         print(f"[PREVIEW] http://<PI_IP>:{args.preview_port}/  (or /stream.mjpg, /snapshot.jpg)")
 
-    print("Starting rpicam-vid...")
+    print(f"[VISION] Identify URL: {identify_url}")
+    print("[VISION] Starting rpicam-vid...")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
 
     tracks: Dict[int, Track] = {}
@@ -327,7 +425,7 @@ def main():
             results = detector.process(frame_rgb)
 
             # 1) collect detections
-            det_bboxes: List[Tuple[int,int,int,int,float]] = []
+            det_bboxes: List[Tuple[int, int, int, int, float]] = []
             if results.detections:
                 for det in results.detections:
                     bbox = det.location_data.relative_bounding_box
@@ -335,7 +433,7 @@ def main():
                     y = int(bbox.ymin * h)
                     bw = int(bbox.width * w)
                     bh = int(bbox.height * h)
-                    score = float(det.score[0])
+                    det_score = float(det.score[0])
 
                     if bw < args.min_face_px or bh < args.min_face_px:
                         continue
@@ -345,26 +443,26 @@ def main():
                     y0 = clamp(y - pad, 0, h - 1)
                     x1 = clamp(x + bw + pad, 0, w)
                     y1 = clamp(y + bh + pad, 0, h)
-                    det_bboxes.append((x0, y0, x1, y1, score))
+                    det_bboxes.append((x0, y0, x1, y1, det_score))
 
             # 2) match detections to tracks
             assigned = set()
-            det_to_track: List[Tuple[int, Tuple[int,int,int,int], float]] = []
+            det_to_track: List[Tuple[int, Tuple[int, int, int, int], float]] = []
 
             for (x0, y0, x1, y1, det_score) in det_bboxes:
                 bb = (x0, y0, x1, y1)
                 best_tid = None
-                best_iou = 0.0
+                best_i = 0.0
 
                 for tid, tr in tracks.items():
                     if tid in assigned:
                         continue
                     s = iou(bb, tr.bbox)
-                    if s > best_iou:
-                        best_iou = s
+                    if s > best_i:
+                        best_i = s
                         best_tid = tid
 
-                if best_tid is not None and best_iou >= 0.20:
+                if best_tid is not None and best_i >= 0.20:
                     tr = tracks[best_tid]
                     tr.bbox = bb
                     tr.last_seen = now
@@ -377,10 +475,23 @@ def main():
                     assigned.add(tid)
                     det_to_track.append((tid, bb, det_score))
 
-            # 3) drop stale tracks
+            # 3) drop stale tracks (+ publish face_lost if needed)
             stale = [tid for tid, tr in tracks.items() if (now - tr.last_seen) > args.track_ttl]
             for tid in stale:
-                del tracks[tid]
+                tr = tracks.get(tid)
+                if tr and tr.last_published_name != "unknown":
+                    mqtt_publish(
+                        mqtt_client,
+                        mqtt_cfg["topic_lost"],
+                        {
+                            "person_id": tr.last_published_name,
+                            "track_id": tid,
+                            "last_seen_ts": int(tr.last_seen),
+                            "ts": int(now),
+                        },
+                    )
+                if tid in tracks:
+                    del tracks[tid]
 
             # 4) identify per track periodically
             for (tid, bb, det_score) in det_to_track:
@@ -403,9 +514,34 @@ def main():
                         tr.confirm_hits += 1
                         tr.score = float(resp.get("score", -1.0))
                         candidate = resp.get("name", "unknown")
+
                         if tr.confirm_hits >= args.confirm_required:
                             tr.name = candidate
                             tr.last_good_name_time = now
+
+                            # Publish known identity (transition or periodic)
+                            if tr.name != "unknown":
+                                should_publish = (tr.name != tr.last_published_name)
+                                if mqtt_cfg["publish_interval"] > 0:
+                                    should_publish = should_publish or (
+                                        (now - tr.last_published_ts) >= mqtt_cfg["publish_interval"]
+                                    )
+
+                                if should_publish:
+                                    mqtt_publish(
+                                        mqtt_client,
+                                        mqtt_cfg["topic_ident"],
+                                        {
+                                            "person_id": tr.name,
+                                            "confidence": tr.score,
+                                            "track_id": tid,
+                                            "bbox": [x0, y0, x1, y1],
+                                            "ts": int(now),
+                                        },
+                                    )
+                                    tr.last_published_name = tr.name
+                                    tr.last_published_ts = now
+
                     else:
                         tr.score = float(resp.get("score", -1.0))
                         if (now - tr.last_good_name_time) > args.latch_hold:
@@ -441,6 +577,13 @@ def main():
 
         if preview_server is not None:
             preview_server.shutdown()
+
+        try:
+            mqtt_client.loop_stop()
+            mqtt_client.disconnect()
+        except Exception:
+            pass
+
 
 if __name__ == "__main__":
     main()
