@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """
-cosmo-audio (v2)
+cosmo-audio (v2) — server-controlled voice
 
 - Wake + VAD loop (arecord + webrtcvad) -> /transcribe -> /converse_text_audio -> play
 - ALSO subscribes to MQTT:
-    - cosmo/audio/greet -> calls /greet_tts (server picks random template) -> play
-    - cosmo/audio/speech_say -> calls /tts (text->wav) -> play
+    - cosmo/audio/greet -> calls /greet_tts (server picks template + voice) -> play
+    - cosmo/audio/speech_say -> calls /tts (text->wav; server picks voice) -> play
 - Mutes wake/VAD while playing audio to avoid self-trigger.
+
+Key change:
+- We DO NOT send voice_id by default.
+- If you pass --voice-id or set VOICE_ID, it will be sent (explicit override).
 """
 
 import argparse
@@ -31,8 +35,10 @@ def _load_env():
         if os.path.exists(fn):
             load_dotenv(fn, override=False)
 
+
 def _env(name: str, default: str = "") -> str:
     return (os.getenv(name, default) or "").strip()
+
 
 def _env_int(name: str, default: int) -> int:
     v = _env(name, "")
@@ -44,6 +50,11 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _none_if_empty(s: Optional[str]) -> Optional[str]:
+    s = (s or "").strip()
+    return s if s else None
+
+
 # ---------------- wav helpers ----------------
 def write_wav(path: Path, pcm_bytes: bytes, sample_rate: int = 16000):
     with wave.open(str(path), "wb") as wf:
@@ -51,6 +62,7 @@ def write_wav(path: Path, pcm_bytes: bytes, sample_rate: int = 16000):
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(pcm_bytes)
+
 
 def wav_duration_seconds(path: Path) -> float:
     try:
@@ -71,9 +83,22 @@ def transcribe(server: str, wav_path: Path, transcribe_path: str) -> str:
     r.raise_for_status()
     return (r.json().get("transcript") or "").strip()
 
-def converse_text_audio(server: str, text: str, out_wav: Path, session_id: str, voice_id: str, converse_path: str):
+
+def converse_text_audio(
+    server: str,
+    text: str,
+    out_wav: Path,
+    session_id: str,
+    voice_id: Optional[str],
+    converse_path: str,
+):
     url = server.rstrip("/") + converse_path
-    data = {"text": text, "session_id": session_id, "voice_id": voice_id}
+
+    data = {"text": text, "session_id": session_id}
+    # Only send voice_id if explicitly set (otherwise server default wins)
+    if voice_id:
+        data["voice_id"] = voice_id
+
     with requests.post(url, data=data, stream=True, timeout=(5, 180)) as r:
         if r.status_code != 200:
             raise RuntimeError(f"{r.status_code}: {r.text}")
@@ -82,17 +107,27 @@ def converse_text_audio(server: str, text: str, out_wav: Path, session_id: str, 
                 if chunk:
                     f.write(chunk)
 
-def tts_text(server: str, text: str, out_wav: Path, voice_id: str, tts_path: str):
+
+def tts_text(server: str, text: str, out_wav: Path, voice_id: Optional[str], tts_path: str):
     url = server.rstrip("/") + tts_path
-    data = {"text": text, "voice_id": voice_id}
+
+    data = {"text": text}
+    if voice_id:
+        data["voice_id"] = voice_id
+
     with requests.post(url, data=data, stream=True, timeout=(5, 60)) as r:
         if r.status_code != 200:
             raise RuntimeError(f"{r.status_code}: {r.text}")
         out_wav.write_bytes(r.content)
 
-def greet_tts(server: str, name: str, out_wav: Path, voice_id: str, greet_path: str):
+
+def greet_tts(server: str, name: str, out_wav: Path, voice_id: Optional[str], greet_path: str):
     url = server.rstrip("/") + greet_path
-    data = {"name": name, "voice_id": voice_id}
+
+    data = {"name": name}
+    if voice_id:
+        data["voice_id"] = voice_id
+
     with requests.post(url, data=data, stream=True, timeout=(5, 60)) as r:
         if r.status_code != 200:
             raise RuntimeError(f"{r.status_code}: {r.text}")
@@ -111,6 +146,7 @@ def aplay(path: Path, device: Optional[str] = None):
 # ---------------- wake parsing ----------------
 def normalize(text: str) -> str:
     return " ".join((text or "").strip().lower().split())
+
 
 def extract_command_after_wake(transcript: str, wake_word: str) -> Optional[str]:
     t = normalize(transcript)
@@ -145,7 +181,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # voice/session/wake
     ap.add_argument("--session-id", default=_env("SESSION_ID", "default"))
-    #ap.add_argument("--voice-id", default=_env("VOICE_ID", "zira"))
+    # IMPORTANT: default is None so server chooses voice. Set VOICE_ID or --voice-id only if you want to override.
+    ap.add_argument("--voice-id", default=_none_if_empty(_env("VOICE_ID", "")),
+                    help="Optional voice override (omit to let server choose default voice)")
     ap.add_argument("--wake-word", default=_env("WAKE_WORD", _env("WAKE_PHRASE", "cosmo")))
     ap.add_argument("--sr", type=int, default=_env_int("SR", _env_int("SAMPLE_RATE", 16000)))
 
@@ -172,6 +210,9 @@ def main():
 
     if not args.server:
         ap.error("Missing server. Set --server or define LLM_SERVER_URL in config.env")
+
+    # Normalize voice_id: None means "server decides"
+    args.voice_id = _none_if_empty(args.voice_id)
 
     # shared mute window (timestamp until which wake/VAD ignores speech)
     mute_until = 0.0
@@ -200,23 +241,24 @@ def main():
             work.mkdir(parents=True, exist_ok=True)
             wav_out = work / "mqtt_reply.wav"
 
+            # NOTE: We intentionally ignore payload["voice_id"] so voice is server-controlled.
+            # If you want to allow overrides, set VOICE_ID / --voice-id on the Pi.
+
             if msg.topic == args.mqtt_topic_greet:
                 name = (payload.get("name") or "").strip()
-                voice_id = (payload.get("voice_id") or args.voice_id).strip() or args.voice_id
                 if not name:
                     return
                 print(f"[audio] RX greet name={name!r}")
-                greet_tts(args.server, name=name, out_wav=wav_out, voice_id=voice_id, greet_path=args.greet_path)
+                greet_tts(args.server, name=name, out_wav=wav_out, voice_id=args.voice_id, greet_path=args.greet_path)
                 set_mute_for_playback(wav_out)
                 aplay(wav_out, device=args.play_device)
 
             elif msg.topic == args.mqtt_topic_say:
                 text = (payload.get("text") or "").strip()
-                voice_id = (payload.get("voice_id") or args.voice_id).strip() or args.voice_id
                 if not text:
                     return
                 print(f"[audio] RX say text={text!r}")
-                tts_text(args.server, text=text, out_wav=wav_out, voice_id=voice_id, tts_path=args.tts_path)
+                tts_text(args.server, text=text, out_wav=wav_out, voice_id=args.voice_id, tts_path=args.tts_path)
                 set_mute_for_playback(wav_out)
                 aplay(wav_out, device=args.play_device)
 
@@ -319,7 +361,7 @@ def main():
                                     cmd,
                                     reply_wav,
                                     session_id=args.session_id,
-                                    voice_id=args.voice_id,
+                                    voice_id=args.voice_id,  # None => server decides
                                     converse_path=args.converse_path,
                                 )
                                 set_mute_for_playback(reply_wav)
