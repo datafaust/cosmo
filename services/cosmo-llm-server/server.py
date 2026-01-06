@@ -51,12 +51,21 @@ WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 TARGET_SR = 16000
 TARGET_CH = 1
 
-# TTS (Windows SAPI via PowerShell System.Speech)
-POWERSHELL_EXE = os.getenv("POWERSHELL_EXE", "powershell.exe")
+# TTS (Piper)
 TTS_TIMEOUT_SEC = float(os.getenv("TTS_TIMEOUT_SEC", "15"))
-TTS_RATE = int(os.getenv("TTS_RATE", "0"))        # SAPI rate: -10..10
-TTS_VOLUME = int(os.getenv("TTS_VOLUME", "100"))  # 0..100
-DEFAULT_VOICE_NAME = os.getenv("TTS_VOICE", "Microsoft Zira Desktop")
+
+BASE_DIR = Path(__file__).resolve().parent
+PIPER_CMD = os.getenv("PIPER_CMD", "piper")  # "piper" if on PATH, or full path to piper.exe
+PIPER_VOICE_DIR = Path(os.getenv(
+    "PIPER_VOICE_DIR",
+    str(BASE_DIR / "assets" / "tts" / "piper-voices")
+))
+PIPER_DEFAULT_VOICE = os.getenv("PIPER_DEFAULT_VOICE", "en_GB-alba-medium")
+
+# Optional: friendly aliases so voice_id="alba" works
+PIPER_VOICE_ALIASES = {
+    "alba": "en_GB-alba-medium",
+}
 
 # Greetings (server-side phrase dictionary)
 GREET_TEMPLATES_JSON = os.getenv(
@@ -84,7 +93,6 @@ tts_lock = asyncio.Lock()
 app = FastAPI(title="Cosmo Robot Brain API (v1)", version="0.5.0")
 
 whisper_model: Optional[WhisperModel] = None
-_TTS_PS1_PATH: Optional[Path] = None
 
 
 @app.on_event("startup")
@@ -98,38 +106,6 @@ def _startup():
     )
 
     SESSIONS.setdefault("default", SessionState(messages=[{"role": "system", "content": SYSTEM_PROMPT}]))
-
-    # Write the PowerShell TTS script once (reused for every request)
-    ps1 = r"""
-param(
-  [Parameter(Mandatory=$true)][string]$TextPath,
-  [Parameter(Mandatory=$true)][string]$OutPath,
-  [string]$Voice = "",
-  [int]$Rate = 0,
-  [int]$Volume = 100
-)
-
-Add-Type -AssemblyName System.Speech
-$tts = New-Object System.Speech.Synthesis.SpeechSynthesizer
-
-if ($Voice -and $Voice.Trim().Length -gt 0) {
-  $tts.SelectVoice($Voice)
-}
-
-$tts.Rate = $Rate
-$tts.Volume = $Volume
-$tts.SetOutputToWaveFile($OutPath)
-
-$text = Get-Content -LiteralPath $TextPath -Raw
-$tts.Speak($text)
-
-$tts.Dispose()
-"""
-    tmp_dir = Path(tempfile.gettempdir()) / "cosmo-api"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    _TTS_PS1_PATH = tmp_dir / "cosmo_tts.ps1"
-    _TTS_PS1_PATH.write_text(ps1, encoding="utf-8")
 
     # Load greeting templates once at startup (still env-driven)
     _GREET_TEMPLATES = _load_greet_templates()
@@ -218,76 +194,73 @@ async def ollama_chat(messages: List[Dict[str, str]]) -> Dict[str, Any]:
         return r.json()
 
 
-def _resolve_voice_name(voice_id: Optional[str]) -> str:
+def _resolve_piper_voice_stem(voice_id: Optional[str]) -> str:
     """
+    Returns the piper voice "stem" (filename without .onnx).
     Accepts:
-      - None -> DEFAULT_VOICE_NAME
-      - "zira" / "david"
-      - registry token strings containing "ZIRA" or "DAVID"
-      - full voice name like "Microsoft Zira Desktop"
+      - None -> PIPER_DEFAULT_VOICE
+      - "alba" -> alias to en_GB-alba-medium (if in PIPER_VOICE_ALIASES)
+      - full stem like "en_GB-alba-medium"
     """
     if not voice_id:
-        return DEFAULT_VOICE_NAME
+        return PIPER_DEFAULT_VOICE
 
     v = voice_id.strip()
     low = v.lower()
 
-    if low in ("zira", "z"):
-        return "Microsoft Zira Desktop"
-    if low in ("david", "d"):
-        return "Microsoft David Desktop"
+    # Alias support
+    if low in PIPER_VOICE_ALIASES:
+        return PIPER_VOICE_ALIASES[low]
 
-    up = v.upper()
-    if "ZIRA" in up:
-        return "Microsoft Zira Desktop"
-    if "DAVID" in up:
-        return "Microsoft David Desktop"
+    # Strip extensions if someone passes them
+    if v.endswith(".onnx"):
+        v = v[:-5]
+    if v.endswith(".onnx.json"):
+        v = v[:-10]
+
+    # Basic hardening: don't allow path traversal
+    v = v.replace("\\", "/")
+    v = v.split("/")[-1]
 
     return v
 
 
-def tts_sapi_to_wav_bytes(text: str, voice_id: Optional[str]) -> bytes:
+def tts_piper_to_wav_bytes(text: str, voice_id: Optional[str]) -> bytes:
     """
-    Generate a WAV via Windows SAPI (System.Speech) using PowerShell.
+    Generate a WAV via Piper (CLI).
+    Expects voice files:
+      <voice>.onnx
+      <voice>.onnx.json
+    inside PIPER_VOICE_DIR.
     """
-    if _TTS_PS1_PATH is None:
-        raise RuntimeError("TTS script not initialized")
+    voice_stem = _resolve_piper_voice_stem(voice_id)
+
+    model_path = PIPER_VOICE_DIR / f"{voice_stem}.onnx"
+    cfg_path = PIPER_VOICE_DIR / f"{voice_stem}.onnx.json"
+
+    if not model_path.exists():
+        raise HTTPException(status_code=400, detail=f"Piper model not found: {model_path}")
+    if not cfg_path.exists():
+        raise HTTPException(status_code=400, detail=f"Piper config not found: {cfg_path}")
 
     tmp_dir = Path(tempfile.gettempdir()) / "cosmo-api"
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    txt_path = tmp_dir / f"tts_{uuid.uuid4().hex}.txt"
     wav_path = tmp_dir / f"tts_{uuid.uuid4().hex}.wav"
 
-    voice_name = _resolve_voice_name(voice_id)
-
     try:
-        txt_path.write_text(text, encoding="utf-8")
-
         cmd = [
-            POWERSHELL_EXE,
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(_TTS_PS1_PATH),
-            "-TextPath",
-            str(txt_path),
-            "-OutPath",
-            str(wav_path),
-            "-Voice",
-            voice_name,
-            "-Rate",
-            str(TTS_RATE),
-            "-Volume",
-            str(TTS_VOLUME),
+            PIPER_CMD,
+            "--model", str(model_path),
+            "--output_file", str(wav_path),
         ]
 
         subprocess.run(
             cmd,
-            check=True,
-            capture_output=True,
+            input=text,
             text=True,
+            capture_output=True,
+            check=True,
             timeout=TTS_TIMEOUT_SEC,
         )
 
@@ -297,13 +270,8 @@ def tts_sapi_to_wav_bytes(text: str, voice_id: Optional[str]) -> bytes:
         raise HTTPException(status_code=504, detail=f"TTS timed out after {TTS_TIMEOUT_SEC}s") from e
     except subprocess.CalledProcessError as e:
         detail = (e.stderr or e.stdout or str(e)).strip()
-        raise HTTPException(status_code=500, detail=f"TTS failed: {detail}") from e
+        raise HTTPException(status_code=500, detail=f"Piper TTS failed: {detail}") from e
     finally:
-        try:
-            if txt_path.exists():
-                txt_path.unlink()
-        except Exception:
-            pass
         try:
             if wav_path.exists():
                 wav_path.unlink()
@@ -311,9 +279,11 @@ def tts_sapi_to_wav_bytes(text: str, voice_id: Optional[str]) -> bytes:
             pass
 
 
+
 async def run_tts(text: str, voice_id: Optional[str]) -> bytes:
     async with tts_lock:
-        return await asyncio.to_thread(tts_sapi_to_wav_bytes, text, voice_id)
+        return await asyncio.to_thread(tts_piper_to_wav_bytes, text, voice_id)
+
 
 
 def _load_greet_templates() -> List[str]:
@@ -393,7 +363,7 @@ async def health():
         "latency_ms": int((time.time() - t0) * 1000),
         "inference_probe_ms": probe_ms,
         "stt_model": WHISPER_SIZE,
-        "tts_backend": "Windows SAPI via PowerShell (System.Speech)",
+        "tts_backend": "Piper (local neural TTS)",
         "tts_voice_default": DEFAULT_VOICE_NAME,
         "tts_timeout_sec": TTS_TIMEOUT_SEC,
         "error": err,
@@ -413,7 +383,7 @@ async def tts(
 
     headers = {
         "X-TTS-Text": _header_safe(txt),
-        "X-Voice-Id": _header_safe(_resolve_voice_name(voice_id), 64),
+        "X-Voice-Id": _header_safe(_resolve_piper_voice_stem(voice_id), 64),
     }
     return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
 
@@ -433,7 +403,7 @@ async def greet_tts(
     headers = {
         "X-Greet-Text": _header_safe(greet_text),
         "X-Name": _header_safe(nm, 64),
-        "X-Voice-Id": _header_safe(_resolve_voice_name(voice_id), 64),
+        "X-Voice-Id": _header_safe(_resolve_piper_voice_stem(voice_id), 64),
     }
     return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
 

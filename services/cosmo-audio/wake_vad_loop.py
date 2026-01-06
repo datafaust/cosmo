@@ -145,7 +145,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # voice/session/wake
     ap.add_argument("--session-id", default=_env("SESSION_ID", "default"))
-    ap.add_argument("--voice-id", default=_env("VOICE_ID", "zira"))
+    #ap.add_argument("--voice-id", default=_env("VOICE_ID", "zira"))
     ap.add_argument("--wake-word", default=_env("WAKE_WORD", _env("WAKE_PHRASE", "cosmo")))
     ap.add_argument("--sr", type=int, default=_env_int("SR", _env_int("SAMPLE_RATE", 16000)))
 
