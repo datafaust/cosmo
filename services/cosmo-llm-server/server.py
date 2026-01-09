@@ -1,11 +1,8 @@
 import os
 import io
 import time
-import uuid
 import base64
 import asyncio
-import subprocess
-import tempfile
 import json
 import random
 from dataclasses import dataclass, field
@@ -28,13 +25,6 @@ SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
     "You are a concise, helpful robot assistant. Keep replies short unless asked."
 )
-# Greetings (server-side phrase dictionary)
-# GREET_TEMPLATES_JSON = os.getenv(
-#     "GREET_TEMPLATES_JSON",
-#     '["Hi {name}.", "Hello {name}.", "Hey {name}, good to see you.", "What\'s up, {name}?", "Good to see you {name}."]'
-# )
-# GREET_FALLBACK_TEXT = os.getenv("GREET_FALLBACK_TEXT", "Hello there.")
-
 
 # Conversation tuning
 MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "12"))
@@ -51,21 +41,11 @@ WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 TARGET_SR = 16000
 TARGET_CH = 1
 
-# TTS (Piper)
+# TTS (Piper microservice)
 TTS_TIMEOUT_SEC = float(os.getenv("TTS_TIMEOUT_SEC", "15"))
-
-BASE_DIR = Path(__file__).resolve().parent
-PIPER_CMD = os.getenv("PIPER_CMD", "piper")  # "piper" if on PATH, or full path to piper.exe
-PIPER_VOICE_DIR = Path(os.getenv(
-    "PIPER_VOICE_DIR",
-    str(BASE_DIR / "assets" / "tts" / "piper-voices")
-))
-PIPER_DEFAULT_VOICE = os.getenv("PIPER_DEFAULT_VOICE", "en_GB-alba-medium")
-
-# Optional: friendly aliases so voice_id="alba" works
-PIPER_VOICE_ALIASES = {
-    "alba": "en_GB-alba-medium",
-}
+TTS_SERVER_URL = os.getenv("TTS_SERVER_URL", "http://127.0.0.1:9100").rstrip("/")
+TTS_DEFAULT_VOICE = os.getenv("TTS_DEFAULT_VOICE", "en_GB-alba-medium")
+DEFAULT_VOICE_NAME = TTS_DEFAULT_VOICE  # used by /health response
 
 # Greetings (server-side phrase dictionary)
 GREET_TEMPLATES_JSON = os.getenv(
@@ -84,7 +64,7 @@ class SessionState:
 
 SESSIONS: Dict[str, SessionState] = {}
 
-# Serialize TTS so we don't spawn multiple SAPI synths at once
+# Serialize TTS so we don't overlap speech
 tts_lock = asyncio.Lock()
 
 # =========================
@@ -93,11 +73,12 @@ tts_lock = asyncio.Lock()
 app = FastAPI(title="Cosmo Robot Brain API (v1)", version="0.5.0")
 
 whisper_model: Optional[WhisperModel] = None
+tts_client: Optional[httpx.AsyncClient] = None
 
 
 @app.on_event("startup")
-def _startup():
-    global whisper_model, _TTS_PS1_PATH, _GREET_TEMPLATES
+async def _startup():
+    global whisper_model, tts_client, _GREET_TEMPLATES
 
     whisper_model = WhisperModel(
         WHISPER_SIZE,
@@ -105,10 +86,24 @@ def _startup():
         compute_type=WHISPER_COMPUTE_TYPE
     )
 
-    SESSIONS.setdefault("default", SessionState(messages=[{"role": "system", "content": SYSTEM_PROMPT}]))
+    SESSIONS.setdefault(
+        "default",
+        SessionState(messages=[{"role": "system", "content": SYSTEM_PROMPT}])
+    )
 
     # Load greeting templates once at startup (still env-driven)
     _GREET_TEMPLATES = _load_greet_templates()
+
+    # Reuse a single HTTP client for TTS calls
+    tts_client = httpx.AsyncClient(timeout=httpx.Timeout(TTS_TIMEOUT_SEC, connect=5.0))
+
+
+@app.on_event("shutdown")
+async def _shutdown():
+    global tts_client
+    if tts_client is not None:
+        await tts_client.aclose()
+        tts_client = None
 
 
 # =========================
@@ -139,7 +134,7 @@ def trim_history(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
     sys = messages[0] if messages[0].get("role") == "system" else {"role": "system", "content": SYSTEM_PROMPT}
     rest = [m for m in messages if m.get("role") != "system"]
 
-    keep = rest[-2 * MAX_HISTORY_TURNS :]
+    keep = rest[-2 * MAX_HISTORY_TURNS:]
     return [sys] + keep
 
 
@@ -194,96 +189,39 @@ async def ollama_chat(messages: List[Dict[str, str]]) -> Dict[str, Any]:
         return r.json()
 
 
-def _resolve_piper_voice_stem(voice_id: Optional[str]) -> str:
+async def tts_service_to_wav_bytes(text: str, voice_id: Optional[str]) -> bytes:
     """
-    Returns the piper voice "stem" (filename without .onnx).
-    Accepts:
-      - None -> PIPER_DEFAULT_VOICE
-      - "alba" -> alias to en_GB-alba-medium (if in PIPER_VOICE_ALIASES)
-      - full stem like "en_GB-alba-medium"
+    Calls the Piper TTS microservice:
+      POST {TTS_SERVER_URL}/tts   (form fields: text, voice_id)
+    Returns raw WAV bytes.
     """
-    if not voice_id:
-        return PIPER_DEFAULT_VOICE
+    global tts_client
+    if tts_client is None:
+        raise RuntimeError("TTS HTTP client not initialized")
 
-    v = voice_id.strip()
-    low = v.lower()
-
-    # Alias support
-    if low in PIPER_VOICE_ALIASES:
-        return PIPER_VOICE_ALIASES[low]
-
-    # Strip extensions if someone passes them
-    if v.endswith(".onnx"):
-        v = v[:-5]
-    if v.endswith(".onnx.json"):
-        v = v[:-10]
-
-    # Basic hardening: don't allow path traversal
-    v = v.replace("\\", "/")
-    v = v.split("/")[-1]
-
-    return v
-
-
-def tts_piper_to_wav_bytes(text: str, voice_id: Optional[str]) -> bytes:
-    """
-    Generate a WAV via Piper (CLI).
-    Expects voice files:
-      <voice>.onnx
-      <voice>.onnx.json
-    inside PIPER_VOICE_DIR.
-    """
-    voice_stem = _resolve_piper_voice_stem(voice_id)
-
-    model_path = PIPER_VOICE_DIR / f"{voice_stem}.onnx"
-    cfg_path = PIPER_VOICE_DIR / f"{voice_stem}.onnx.json"
-
-    if not model_path.exists():
-        raise HTTPException(status_code=400, detail=f"Piper model not found: {model_path}")
-    if not cfg_path.exists():
-        raise HTTPException(status_code=400, detail=f"Piper config not found: {cfg_path}")
-
-    tmp_dir = Path(tempfile.gettempdir()) / "cosmo-api"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    wav_path = tmp_dir / f"tts_{uuid.uuid4().hex}.wav"
+    data = {"text": text}
+    if voice_id:
+        data["voice_id"] = voice_id
 
     try:
-        cmd = [
-            PIPER_CMD,
-            "--model", str(model_path),
-            "--output_file", str(wav_path),
-        ]
-
-        subprocess.run(
-            cmd,
-            input=text,
-            text=True,
-            capture_output=True,
-            check=True,
-            timeout=TTS_TIMEOUT_SEC,
-        )
-
-        return wav_path.read_bytes()
-
-    except subprocess.TimeoutExpired as e:
+        r = await tts_client.post(f"{TTS_SERVER_URL}/tts", data=data)
+    except httpx.TimeoutException as e:
         raise HTTPException(status_code=504, detail=f"TTS timed out after {TTS_TIMEOUT_SEC}s") from e
-    except subprocess.CalledProcessError as e:
-        detail = (e.stderr or e.stdout or str(e)).strip()
-        raise HTTPException(status_code=500, detail=f"Piper TTS failed: {detail}") from e
-    finally:
-        try:
-            if wav_path.exists():
-                wav_path.unlink()
-        except Exception:
-            pass
+    except httpx.RequestError as e:
+        raise HTTPException(status_code=502, detail=f"TTS service not reachable: {e}") from e
 
+    if r.status_code != 200:
+        # try to surface useful errors from the TTS service
+        detail = (r.text or "").strip()
+        raise HTTPException(status_code=502, detail=f"TTS service error: {r.status_code} {detail}")
+
+    return r.content
 
 
 async def run_tts(text: str, voice_id: Optional[str]) -> bytes:
+    # Keep serialization here to avoid overlapping speech output + to reduce burst load
     async with tts_lock:
-        return await asyncio.to_thread(tts_piper_to_wav_bytes, text, voice_id)
-
+        return await tts_service_to_wav_bytes(text, voice_id)
 
 
 def _load_greet_templates() -> List[str]:
@@ -326,9 +264,10 @@ def make_random_greeting(name: Optional[str]) -> str:
 async def health():
     t0 = time.time()
     tags_ok = False
-    tags = []
+    tags: List[str] = []
     err = None
 
+    # Ollama reachability
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.get(f"{OLLAMA_URL}/api/tags")
@@ -353,6 +292,15 @@ async def health():
         except Exception as e:
             err = f"inference probe failed: {e}"
 
+    # TTS service reachability (best-effort)
+    tts_ok = False
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.get(f"{TTS_SERVER_URL}/health")
+            tts_ok = (r.status_code == 200)
+    except Exception:
+        tts_ok = False
+
     return {
         "ok": True,
         "server_time_ms": _now_ms(),
@@ -363,7 +311,8 @@ async def health():
         "latency_ms": int((time.time() - t0) * 1000),
         "inference_probe_ms": probe_ms,
         "stt_model": WHISPER_SIZE,
-        "tts_backend": "Piper (local neural TTS)",
+        "tts_backend": f"Piper TTS Service ({TTS_SERVER_URL})",
+        "tts_service_reachable": tts_ok,
         "tts_voice_default": DEFAULT_VOICE_NAME,
         "tts_timeout_sec": TTS_TIMEOUT_SEC,
         "error": err,
@@ -383,7 +332,7 @@ async def tts(
 
     headers = {
         "X-TTS-Text": _header_safe(txt),
-        "X-Voice-Id": _header_safe(_resolve_piper_voice_stem(voice_id), 64),
+        "X-Voice-Id": _header_safe(voice_id or TTS_DEFAULT_VOICE, 64),
     }
     return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
 
@@ -403,7 +352,7 @@ async def greet_tts(
     headers = {
         "X-Greet-Text": _header_safe(greet_text),
         "X-Name": _header_safe(nm, 64),
-        "X-Voice-Id": _header_safe(_resolve_piper_voice_stem(voice_id), 64),
+        "X-Voice-Id": _header_safe(voice_id or TTS_DEFAULT_VOICE, 64),
     }
     return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
 
