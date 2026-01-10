@@ -1,4 +1,5 @@
 import os
+import re
 import io
 import time
 import base64
@@ -13,7 +14,7 @@ import httpx
 import numpy as np
 import soundfile as sf
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from faster_whisper import WhisperModel
 
 # =========================
@@ -53,6 +54,12 @@ GREET_TEMPLATES_JSON = os.getenv(
     '["Hi {name}.", "Hello {name}.", "Hey {name}, good to see you.", "What\'s up, {name}?", "Yo {name}."]'
 )
 GREET_FALLBACK_TEXT = os.getenv("GREET_FALLBACK_TEXT", "Hello there.")
+ENABLE_SERVER_VAD = os.getenv("ENABLE_SERVER_VAD", "false").strip().lower() in ("1", "true", "yes", "on")
+ENABLE_AUDIO_STREAMING = os.getenv("ENABLE_AUDIO_STREAMING", "true").strip().lower() in (
+    "1", "true", "yes", "on"
+)
+
+
 
 # =========================
 # Simple in-memory session store
@@ -109,6 +116,15 @@ async def _shutdown():
 # =========================
 # Helpers
 # =========================
+
+def split_into_sentences(text: str) -> list[str]:
+    text = (text or "").strip()
+    if not text:
+        return []
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    return [p.strip() for p in parts if p.strip()]
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -163,12 +179,16 @@ def stt_transcribe(pcm16k: np.ndarray) -> str:
     if whisper_model is None:
         raise RuntimeError("Whisper model not loaded")
 
-    segments, _info = whisper_model.transcribe(
-        pcm16k,
-        language="en",
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500}
-    )
+    kwargs = {"language": "en"}
+
+    if ENABLE_SERVER_VAD:
+        kwargs["vad_filter"] = True
+        kwargs["vad_parameters"] = {"min_silence_duration_ms": 500}
+    else:
+        kwargs["vad_filter"] = False
+
+    segments, _info = whisper_model.transcribe(pcm16k, **kwargs)
+
     return " ".join(seg.text.strip() for seg in segments).strip()
 
 
@@ -504,3 +524,155 @@ async def converse_text_audio(
         "X-Assistant-Text": _header_safe(assistant_text),
     }
     return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
+
+@app.post("/converse_text_audio_chunked")
+async def converse_text_audio_chunked(
+    text: str = Form(...),
+    session_id: str = Form("default"),
+    voice_id: Optional[str] = Form(None),
+):
+    if not ENABLE_AUDIO_STREAMING:
+        raise HTTPException(status_code=404, detail="Chunked audio streaming is disabled (ENABLE_AUDIO_STREAMING=false)")
+
+    user_text = (text or "").strip()
+    if not user_text:
+        raise HTTPException(status_code=400, detail="Empty text")
+
+    # --- normal session + LLM flow (same as your existing endpoint) ---
+    st = ensure_session(session_id)
+    st.messages = trim_history(st.messages)
+    st.messages.append({"role": "user", "content": user_text})
+
+    chat_json = await ollama_chat(st.messages)
+    assistant_text = (chat_json.get("message") or {}).get("content", "").strip() or "(no response)"
+
+    st.messages.append({"role": "assistant", "content": assistant_text})
+    st.messages = trim_history(st.messages)
+
+    chunks = split_into_sentences(assistant_text)
+
+    async def event_stream():
+        # 1) Send a header event so the client knows what’s coming
+        header = {
+            "type": "meta",
+            "session_id": session_id,
+            "voice_id": voice_id,
+            "num_chunks": len(chunks),
+        }
+        yield (json.dumps(header) + "\n").encode("utf-8")
+
+        # 2) For each chunk: call Piper and emit audio immediately
+        for i, chunk_text in enumerate(chunks):
+            wav_bytes = await run_tts(chunk_text, voice_id)  # sequential because of await + your tts_lock
+            payload = {
+                "type": "chunk",
+                "i": i,
+                "text": chunk_text,
+                "wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+            }
+            yield (json.dumps(payload) + "\n").encode("utf-8")
+
+        # 3) Done event
+        yield (json.dumps({"type": "done"}) + "\n").encode("utf-8")
+
+    return StreamingResponse(event_stream(), media_type="application/x-ndjson")
+
+
+
+# testing-----
+
+
+
+def split_and_coalesce(text: str, *, min_chars: int = 120, max_chars: int = 280) -> list[str]:
+    """
+    Turn an LLM reply into speakable chunks:
+    - sentence-ish split
+    - then merge tiny fragments (like "1.") into bigger chunks
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+
+    # 1) rough sentence split
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    parts = [p.strip() for p in parts if p.strip()]
+
+    # 2) coalesce into 120-280 char chunks
+    chunks: list[str] = []
+    buf = ""
+
+    def flush():
+        nonlocal buf
+        if buf.strip():
+            chunks.append(buf.strip())
+        buf = ""
+
+    for p in parts:
+        # If this is a tiny bullet/number fragment, force it to join the next text
+        if re.fullmatch(r"(\d+[\.\)]|[-•])", p) or len(p) < 8:
+            if buf:
+                buf = buf + " " + p
+            else:
+                buf = p
+            continue
+
+        # Normal append
+        candidate = (buf + " " + p).strip() if buf else p
+        if len(candidate) <= max_chars:
+            buf = candidate
+        else:
+            # if buf is still tiny, accept slightly-over chunks rather than splitting awkwardly
+            if buf and len(buf) < min_chars:
+                buf = candidate
+            else:
+                flush()
+                buf = p
+
+    flush()
+    return chunks
+
+
+@app.post("/converse_text_stream")
+async def converse_text_stream(
+    text: str = Form(...),
+    session_id: str = Form("default"),
+):
+    if not ENABLE_AUDIO_STREAMING:
+        raise HTTPException(status_code=404, detail="Streaming is disabled (ENABLE_AUDIO_STREAMING=false)")
+
+    user_text = (text or "").strip()
+    if not user_text:
+        raise HTTPException(status_code=400, detail="Empty text")
+
+    # Normal session + LLM flow (same as /converse_text_audio)
+    st = ensure_session(session_id)
+    st.messages = trim_history(st.messages)
+    st.messages.append({"role": "user", "content": user_text})
+
+    chat_json = await ollama_chat(st.messages)
+    assistant_text = (chat_json.get("message") or {}).get("content", "").strip() or "(no response)"
+
+    st.messages.append({"role": "assistant", "content": assistant_text})
+    st.messages = trim_history(st.messages)
+
+    chunks = split_and_coalesce(assistant_text)
+
+    async def ndjson_stream():
+        # meta first
+        yield (json.dumps({
+            "type": "meta",
+            "session_id": session_id,
+            "num_chunks": len(chunks),
+        }) + "\n").encode("utf-8")
+
+        # then chunks
+        for i, chunk_text in enumerate(chunks):
+            yield (json.dumps({
+                "type": "chunk",
+                "i": i,
+                "text": chunk_text,
+            }) + "\n").encode("utf-8")
+
+        yield (json.dumps({"type": "done"}) + "\n").encode("utf-8")
+
+    return StreamingResponse(ndjson_stream(), media_type="application/x-ndjson")

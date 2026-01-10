@@ -189,11 +189,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # VAD
     ap.add_argument("--vad-mode", type=int, default=_env_int("VAD_MODE", _env_int("VAD_AGGRESSIVENESS", 2)))
-    ap.add_argument("--frame-ms", type=int, default=_env_int("FRAME_MS", 30), choices=[10, 20, 30])
+    ap.add_argument("--frame-ms", type=int, default=_env_int("FRAME_MS", 20), choices=[10, 20, 30])
     ap.add_argument("--pre-roll-ms", type=int, default=_env_int("PRE_ROLL_MS", 300))
-    ap.add_argument("--start-speech-ms", type=int, default=_env_int("START_SPEECH_MS", 120))
-    ap.add_argument("--end-silence-ms", type=int, default=_env_int("END_SILENCE_MS", 800))
-    ap.add_argument("--cooldown-ms", type=int, default=_env_int("COOLDOWN_MS", 350))
+    ap.add_argument("--start-speech-ms", type=int, default=_env_int("START_SPEECH_MS", 80))
+    ap.add_argument("--end-silence-ms", type=int, default=_env_int("END_SILENCE_MS", 400))
+    ap.add_argument("--cooldown-ms", type=int, default=_env_int("COOLDOWN_MS", 250))
 
     # MQTT
     ap.add_argument("--mqtt-host", default=_env("MQTT_HOST", "127.0.0.1"))
