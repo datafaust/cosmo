@@ -12,6 +12,9 @@ def main():
 
     print("=== Remember: fausto likes potato chips ===")
     store.remember_like(person_id, "potato chips")
+    store.remember_like(person_id, "potato chips")
+    print(store.list_likes(person_id))
+
 
     print("=== List likes (expect: ['potato chips']) ===")
     likes = store.list_likes(person_id)
