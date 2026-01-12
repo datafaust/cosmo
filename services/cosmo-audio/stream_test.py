@@ -2,16 +2,13 @@
 """
 Option A (minimal change): Prefetch next chunk TTS while current chunk plays.
 
-- Thread 1 (reader): streams NDJSON from /converse_text_stream into a queue
-- Thread 2 (tts worker): does /tts calls (one at a time) in the background
-- Main thread: plays audio; always tries to keep "next chunk" already synthesized
-
-Uses config.env like wake_vad_loop.py:
-  LLM_SERVER_URL
-  LLM_TTS_PATH (default /tts)
-  SESSION_ID (default default)
-  PLAY_DEVICE (optional)
-  VOICE_ID (optional override; omitted by default)
+DIAGNOSTICS ADDED:
+- time to first chunk text
+- per-chunk TTS time
+- per-chunk disk write time
+- per-chunk playback (aplay) blocking time
+- "gap" between chunks (silence you perceive)
+- whether prefetch completed before playback ended
 """
 
 import argparse
@@ -90,12 +87,12 @@ def main():
 
     t0 = time.time()
     first_audio_at = None
+    first_chunk_text_at = None
 
     # ---- queue for streamed NDJSON messages ----
     msg_q: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=100)
 
     def reader_thread():
-        """Continuously read NDJSON from /converse_text_stream and push messages into msg_q."""
         sess_stream = requests.Session()
         try:
             with sess_stream.post(
@@ -127,7 +124,7 @@ def main():
     rt.start()
 
     # ---- TTS worker (one thread) with its own keep-alive Session ----
-    def tts_fetch(i: int, chunk_text: str) -> Tuple[int, str, bytes]:
+    def tts_fetch(i: int, chunk_text: str) -> Tuple[int, str, bytes, float]:
         sess_tts = getattr(tts_fetch, "_sess", None)
         if sess_tts is None:
             sess_tts = requests.Session()
@@ -137,15 +134,17 @@ def main():
         if args.voice_id:
             form["voice_id"] = args.voice_id
 
+        t_start = time.time()
         tr = sess_tts.post(tts_url, data=form, timeout=(5, 60))
+        t_end = time.time()
+
         if tr.status_code != 200:
             raise RuntimeError(f"TTS {tr.status_code}: {tr.text}")
-        return i, chunk_text, tr.content
+        return i, chunk_text, tr.content, (t_end - t_start)
 
     executor = ThreadPoolExecutor(max_workers=1)
 
     def get_next_chunk_msg() -> Optional[Dict[str, Any]]:
-        """Pull messages until we get a chunk/done/error (skip meta/warn)."""
         while True:
             msg = msg_q.get()
             mtype = msg.get("type")
@@ -158,7 +157,12 @@ def main():
                 continue
             return msg
 
-    # ---- pipeline: keep one chunk pre-synthesized ----
+    # ---- diagnostics state ----
+    prev_play_end = None  # end time of previous aplay
+    total_tts_time = 0.0
+    total_play_time = 0.0
+    total_write_time = 0.0
+
     next_future = None
 
     # Prime: wait for first chunk, schedule its TTS
@@ -176,25 +180,35 @@ def main():
     assert msg.get("type") == "chunk"
     i0 = int(msg.get("i", 0))
     t0_text = (msg.get("text") or "").strip()
+    if first_chunk_text_at is None:
+        first_chunk_text_at = time.time()
+        print(f"[pi] first chunk text at {first_chunk_text_at - t0:.2f}s")
+
     next_future = executor.submit(tts_fetch, i0, t0_text)
 
     try:
         while True:
-            # Wait for current chunk audio (the one in next_future)
+            # Wait for current chunk audio
             try:
-                i, chunk_text, wav_bytes = next_future.result()
+                i, chunk_text, wav_bytes, tts_sec = next_future.result()
             except Exception as e:
                 print(f"[pi] TTS worker error: {e}")
                 return
 
+            total_tts_time += tts_sec
+
+            # Write WAV and time it
+            t_write0 = time.time()
             wav_path = work / f"chunk_{i:03d}.wav"
             wav_path.write_bytes(wav_bytes)
+            write_sec = time.time() - t_write0
+            total_write_time += write_sec
 
             if first_audio_at is None:
                 first_audio_at = time.time()
                 print(f"[pi] first audio ready at {first_audio_at - t0:.2f}s")
 
-            # BEFORE playing current, try to schedule the next chunk TTS (prefetch)
+            # Pull next message BEFORE playing (so we can prefetch)
             msg = get_next_chunk_msg()
             if msg is None:
                 print("[pi] stream ended unexpectedly")
@@ -204,33 +218,68 @@ def main():
                 print(f"[pi] stream error: {msg}")
                 return
 
+            # Calculate gap since previous playback ended
+            now = time.time()
+            if prev_play_end is not None:
+                gap = now - prev_play_end
+                if gap > 0.02:
+                    print(f"[pi] GAP before chunk {i}: {gap:.3f}s")
+
+            # Print current chunk + timings
+            print(f"\n[pi] chunk {i}: {chunk_text[:80]}{'...' if len(chunk_text) > 80 else ''}")
+            print(f"[pi] timings chunk {i}: tts={tts_sec:.2f}s write={write_sec*1000:.1f}ms")
+
             if msg.get("type") == "done":
-                # No next chunk. Play the last one and exit.
-                print(f"\n[pi] chunk {i}: {chunk_text[:80]}{'...' if len(chunk_text) > 80 else ''}")
+                # No next chunk: play last and exit
                 print(f"[pi] playing last chunk {i}...")
+                t_play0 = time.time()
                 aplay(wav_path, device=args.play_device)
+                play_sec = time.time() - t_play0
+                total_play_time += play_sec
+                prev_play_end = time.time()
+                print(f"[pi] play chunk {i}: {play_sec:.2f}s")
                 print("\n[pi] done")
                 break
 
-            # msg is next chunk => schedule its TTS now (overlaps with playback)
+            # Next chunk exists: schedule its TTS now (overlaps playback)
             assert msg.get("type") == "chunk"
             i_next = int(msg.get("i", 0))
             text_next = (msg.get("text") or "").strip()
+            if first_chunk_text_at is None:
+                first_chunk_text_at = time.time()
 
-            print(f"\n[pi] chunk {i}: {chunk_text[:80]}{'...' if len(chunk_text) > 80 else ''}")
+            # schedule next TTS
             print(f"[pi] prefetching chunk {i_next} while playing chunk {i}...")
             next_future = executor.submit(tts_fetch, i_next, text_next)
 
-            # Play current chunk (this blocks; meanwhile next chunk TTS runs)
+            # Play current chunk (blocks)
+            t_play0 = time.time()
             aplay(wav_path, device=args.play_device)
+            play_sec = time.time() - t_play0
+            total_play_time += play_sec
+            prev_play_end = time.time()
+            print(f"[pi] play chunk {i}: {play_sec:.2f}s")
+
+            # Was prefetch finished already? (if yes, next chunk should start with near-zero gap)
+            if next_future.done():
+                print(f"[pi] prefetch status: next chunk {i_next} READY before playback ended ✅")
+            else:
+                print(f"[pi] prefetch status: next chunk {i_next} NOT ready by playback end ❌")
 
     finally:
         executor.shutdown(wait=False)
 
     total = time.time() - t0
+    print("\n========== SUMMARY ==========")
     print(f"[pi] total time: {total:.2f}s")
     if first_audio_at:
         print(f"[pi] time-to-first-audio: {first_audio_at - t0:.2f}s")
+    if first_chunk_text_at:
+        print(f"[pi] time-to-first-chunk-text: {first_chunk_text_at - t0:.2f}s")
+    print(f"[pi] total_tts_time:   {total_tts_time:.2f}s")
+    print(f"[pi] total_play_time:  {total_play_time:.2f}s")
+    print(f"[pi] total_write_time: {total_write_time*1000:.1f}ms")
+    print("=============================\n")
 
 
 if __name__ == "__main__":
