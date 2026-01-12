@@ -66,6 +66,19 @@ def load_stall_wavs(stall_dir: Path) -> Dict[str, List[Path]]:
                 cats[cat] = files
     return cats
 
+def wait_stall_audio_to_finish():
+    """If a stall wav is currently playing, wait for it to finish (no interruption)."""
+    nonlocal stall_proc
+    with stall_proc_lock:
+        p = stall_proc
+    if p and p.poll() is None:
+        # wait outside the lock
+        p.wait()
+    with stall_proc_lock:
+        # clear it if it ended
+        if stall_proc and stall_proc.poll() is not None:
+            stall_proc = None
+
 
 def main():
     _load_env()
@@ -180,7 +193,7 @@ def main():
             # wait until time threshold or first chunk arrives
             while True:
                 if got_first_chunk_event.is_set():
-                    stop_stall_audio()
+                    #stop_stall_audio()
                     return
                 elapsed = time.time() - t0
                 if elapsed >= when:
@@ -346,6 +359,7 @@ def main():
             if msg.get("type") == "done":
                 print(f"[pi] playing last chunk {i}...")
                 t_play0 = time.time()
+                wait_stall_audio_to_finish()
                 aplay_blocking(wav_path, device=args.play_device)
                 play_sec = time.time() - t_play0
                 total_play_time += play_sec
@@ -367,6 +381,7 @@ def main():
             next_future = executor.submit(tts_fetch, i_next, text_next)
 
             t_play0 = time.time()
+            wait_stall_audio_to_finish()
             aplay_blocking(wav_path, device=args.play_device)
             play_sec = time.time() - t_play0
             total_play_time += play_sec
