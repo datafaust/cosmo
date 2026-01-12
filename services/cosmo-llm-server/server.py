@@ -23,14 +23,10 @@ from faster_whisper import WhisperModel
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma3:4b")
 SYSTEM_PROMPT = os.getenv(
-    "SYSTEM_PROMPT",
-    "You are Cosmo, a helpful robot assistant. Your output will be spoken aloud. "
-    "Write conversational speech with short sentences and short paragraphs. "
-    "No markdown. No bullet points. No numbering. No code blocks. No emojis. "
-    "Use simple words. Avoid parentheticals. Avoid special characters like *, #, -, and /. "
-    "If giving steps, say them as sentences like: 'First, ... Next, ... Finally, ...'. "
-    "Keep answers under 6 sentences unless the user asks for more."
+  "SYSTEM_PROMPT",
+  "You are Cosmo, a robot voice. Speak plainly. Short sentences. No markdown, lists, code, emojis, or symbols. Simple words. Steps: First/Next/Finally. Max 6 sentences unless asked."
 )
+
 
 # Conversation tuning
 MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "12"))
@@ -63,10 +59,10 @@ GREET_FALLBACK_TEXT = os.getenv("GREET_FALLBACK_TEXT", "Hello there.")
 ENABLE_SERVER_VAD = os.getenv("ENABLE_SERVER_VAD", "false").strip().lower() in ("1", "true", "yes", "on")
 
 # Existing flag name kept (it gates your streaming endpoints)
-ENABLE_AUDIO_STREAMING = os.getenv("ENABLE_AUDIO_STREAMING", "true").strip().lower() in ("1", "true", "yes", "on")
+ENABLE_AUDIO_STREAMING = os.getenv("ENABLE_AUDIO_STREAMING", "false").strip().lower() in ("1", "true", "yes", "on")
 
 # New: gate “true LLM streaming” inside /converse_text_stream
-ENABLE_LLM_STREAMING = os.getenv("ENABLE_LLM_STREAMING", "true").strip().lower() in ("1", "true", "yes", "on")
+ENABLE_LLM_STREAMING = os.getenv("ENABLE_LLM_STREAMING", "fasle").strip().lower() in ("1", "true", "yes", "on")
 
 # Streaming chunk tuning (text streaming)
 STREAM_FIRST_MIN_CHARS = int(os.getenv("STREAM_FIRST_MIN_CHARS", "80"))
