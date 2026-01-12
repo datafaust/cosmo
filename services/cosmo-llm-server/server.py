@@ -6,9 +6,9 @@ import base64
 import asyncio
 import json
 import random
+from time import perf_counter
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 
 import httpx
 import numpy as np
@@ -31,7 +31,6 @@ SYSTEM_PROMPT = os.getenv(
     "If giving steps, say them as sentences like: 'First, ... Next, ... Finally, ...'. "
     "Keep answers under 6 sentences unless the user asks for more."
 )
-
 
 # Conversation tuning
 MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "12"))
@@ -60,11 +59,21 @@ GREET_TEMPLATES_JSON = os.getenv(
     '["Hi {name}.", "Hello {name}.", "Hey {name}, good to see you.", "What\'s up, {name}?", "Yo {name}."]'
 )
 GREET_FALLBACK_TEXT = os.getenv("GREET_FALLBACK_TEXT", "Hello there.")
-ENABLE_SERVER_VAD = os.getenv("ENABLE_SERVER_VAD", "false").strip().lower() in ("1", "true", "yes", "on")
-ENABLE_AUDIO_STREAMING = os.getenv("ENABLE_AUDIO_STREAMING", "true").strip().lower() in (
-    "1", "true", "yes", "on"
-)
 
+ENABLE_SERVER_VAD = os.getenv("ENABLE_SERVER_VAD", "false").strip().lower() in ("1", "true", "yes", "on")
+ENABLE_AUDIO_STREAMING = os.getenv("ENABLE_AUDIO_STREAMING", "true").strip().lower() in ("1", "true", "yes", "on")
+
+# Timing logs
+ENABLE_TIMING_LOGS = os.getenv("ENABLE_TIMING_LOGS", "true").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _mk_req_id() -> str:
+    return f"{int(time.time() * 1000)}-{random.randint(1000, 9999)}"
+
+
+def _tlog(req_id: str, msg: str):
+    if ENABLE_TIMING_LOGS:
+        print(f"[timing][{req_id}] {msg}", flush=True)
 
 
 # =========================
@@ -74,6 +83,7 @@ ENABLE_AUDIO_STREAMING = os.getenv("ENABLE_AUDIO_STREAMING", "true").strip().low
 class SessionState:
     messages: List[Dict[str, str]] = field(default_factory=list)
     updated_at: float = field(default_factory=time.time)
+
 
 SESSIONS: Dict[str, SessionState] = {}
 
@@ -104,7 +114,6 @@ async def _startup():
         SessionState(messages=[{"role": "system", "content": SYSTEM_PROMPT}])
     )
 
-    # Load greeting templates once at startup (still env-driven)
     _GREET_TEMPLATES = _load_greet_templates()
 
     # Reuse a single HTTP client for TTS calls
@@ -122,15 +131,6 @@ async def _shutdown():
 # =========================
 # Helpers
 # =========================
-
-def split_into_sentences(text: str) -> list[str]:
-    text = (text or "").strip()
-    if not text:
-        return []
-    parts = re.split(r"(?<=[.!?])\s+", text)
-    return [p.strip() for p in parts if p.strip()]
-
-
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -155,7 +155,6 @@ def trim_history(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
 
     sys = messages[0] if messages[0].get("role") == "system" else {"role": "system", "content": SYSTEM_PROMPT}
     rest = [m for m in messages if m.get("role") != "system"]
-
     keep = rest[-2 * MAX_HISTORY_TURNS:]
     return [sys] + keep
 
@@ -185,7 +184,7 @@ def stt_transcribe(pcm16k: np.ndarray) -> str:
     if whisper_model is None:
         raise RuntimeError("Whisper model not loaded")
 
-    kwargs = {"language": "en"}
+    kwargs: Dict[str, Any] = {"language": "en"}
 
     if ENABLE_SERVER_VAD:
         kwargs["vad_filter"] = True
@@ -194,11 +193,10 @@ def stt_transcribe(pcm16k: np.ndarray) -> str:
         kwargs["vad_filter"] = False
 
     segments, _info = whisper_model.transcribe(pcm16k, **kwargs)
-
     return " ".join(seg.text.strip() for seg in segments).strip()
 
 
-async def ollama_chat(messages: List[Dict[str, str]]) -> Dict[str, Any]:
+async def ollama_chat(messages: List[Dict[str, str]], *, req_id: str = "") -> Dict[str, Any]:
     payload = {
         "model": OLLAMA_MODEL,
         "messages": messages,
@@ -207,15 +205,21 @@ async def ollama_chat(messages: List[Dict[str, str]]) -> Dict[str, Any]:
         "keep_alive": KEEP_ALIVE,
     }
 
+    t0 = perf_counter()
     timeout = httpx.Timeout(120.0, connect=10.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         r = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"Ollama error: {r.status_code} {r.text}")
-        return r.json()
+    ms = int((perf_counter() - t0) * 1000)
+
+    if r.status_code != 200:
+        _tlog(req_id, f"ollama_chat ERROR status={r.status_code} ms={ms} body={r.text[:200]!r}")
+        raise HTTPException(status_code=502, detail=f"Ollama error: {r.status_code} {r.text}")
+
+    _tlog(req_id, f"ollama_chat OK ms={ms} msgs={len(messages)} model={OLLAMA_MODEL}")
+    return r.json()
 
 
-async def tts_service_to_wav_bytes(text: str, voice_id: Optional[str]) -> bytes:
+async def tts_service_to_wav_bytes(text: str, voice_id: Optional[str], *, req_id: str = "") -> bytes:
     """
     Calls the Piper TTS microservice:
       POST {TTS_SERVER_URL}/tts   (form fields: text, voice_id)
@@ -232,29 +236,55 @@ async def tts_service_to_wav_bytes(text: str, voice_id: Optional[str]) -> bytes:
     try:
         r = await tts_client.post(f"{TTS_SERVER_URL}/tts", data=data)
     except httpx.TimeoutException as e:
+        _tlog(req_id, f"piper ERROR timeout after {TTS_TIMEOUT_SEC}s")
         raise HTTPException(status_code=504, detail=f"TTS timed out after {TTS_TIMEOUT_SEC}s") from e
     except httpx.RequestError as e:
+        _tlog(req_id, f"piper ERROR request_error {e}")
         raise HTTPException(status_code=502, detail=f"TTS service not reachable: {e}") from e
 
     if r.status_code != 200:
-        # try to surface useful errors from the TTS service
         detail = (r.text or "").strip()
+        _tlog(req_id, f"piper ERROR status={r.status_code} body={detail[:200]!r}")
         raise HTTPException(status_code=502, detail=f"TTS service error: {r.status_code} {detail}")
 
     return r.content
 
 
-async def run_tts(text: str, voice_id: Optional[str]) -> bytes:
-    # Keep serialization here to avoid overlapping speech output + to reduce burst load
+async def run_tts_timed(
+    text: str,
+    voice_id: Optional[str],
+    *,
+    req_id: str = "",
+    label: str = ""
+) -> Tuple[bytes, Dict[str, int]]:
+    """
+    Measures:
+      - time waiting for the tts_lock
+      - time spent in Piper service call
+    """
+    wait0 = perf_counter()
     async with tts_lock:
-        return await tts_service_to_wav_bytes(text, voice_id)
+        lock_wait_ms = int((perf_counter() - wait0) * 1000)
+
+        t0 = perf_counter()
+        wav = await tts_service_to_wav_bytes(text, voice_id, req_id=req_id)
+        piper_ms = int((perf_counter() - t0) * 1000)
+
+    total_ms = lock_wait_ms + piper_ms
+    _tlog(
+        req_id,
+        f"tts OK ms={total_ms} (lock_wait={lock_wait_ms} piper={piper_ms}) "
+        f"chars={len(text)} voice={(voice_id or TTS_DEFAULT_VOICE)} label={label}"
+    )
+    return wav, {"tts_total": total_ms, "tts_lock_wait": lock_wait_ms, "tts_piper": piper_ms}
+
+
+async def run_tts(text: str, voice_id: Optional[str], *, req_id: str = "", label: str = "") -> bytes:
+    wav, _meta = await run_tts_timed(text, voice_id, req_id=req_id, label=label)
+    return wav
 
 
 def _load_greet_templates() -> List[str]:
-    """
-    Loads greeting templates from GREET_TEMPLATES_JSON (JSON array).
-    Templates may contain {name}. If not present, name will be appended.
-    """
     try:
         templates = json.loads(GREET_TEMPLATES_JSON)
         if isinstance(templates, list):
@@ -283,6 +313,47 @@ def make_random_greeting(name: Optional[str]) -> str:
     return f"{tmpl} {name}"
 
 
+def split_and_coalesce(text: str, *, min_chars: int = 120, max_chars: int = 280) -> List[str]:
+    """
+    Turn an LLM reply into speakable chunks:
+    - sentence-ish split
+    - then merge tiny fragments (like "1.") into bigger chunks
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    parts = [p.strip() for p in parts if p.strip()]
+
+    chunks: List[str] = []
+    buf = ""
+
+    def flush():
+        nonlocal buf
+        if buf.strip():
+            chunks.append(buf.strip())
+        buf = ""
+
+    for p in parts:
+        if re.fullmatch(r"(\d+[\.\)]|[-•\*#])", p) or len(p) < 8:
+            buf = (buf + " " + p).strip() if buf else p
+            continue
+
+        candidate = (buf + " " + p).strip() if buf else p
+        if len(candidate) <= max_chars:
+            buf = candidate
+        else:
+            if buf and len(buf) < min_chars:
+                buf = candidate
+            else:
+                flush()
+                buf = p
+
+    flush()
+    return chunks
+
+
 # =========================
 # Routes
 # =========================
@@ -293,7 +364,6 @@ async def health():
     tags: List[str] = []
     err = None
 
-    # Ollama reachability
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.get(f"{OLLAMA_URL}/api/tags")
@@ -318,7 +388,6 @@ async def health():
         except Exception as e:
             err = f"inference probe failed: {e}"
 
-    # TTS service reachability (best-effort)
     tts_ok = False
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
@@ -350,16 +419,23 @@ async def tts(
     text: str = Form(...),
     voice_id: Optional[str] = Form(None),
 ):
+    req_id = _mk_req_id()
+    t_req0 = perf_counter()
+
     txt = (text or "").strip()
     if not txt:
         raise HTTPException(status_code=400, detail="Empty text")
 
-    wav_bytes = await run_tts(txt, voice_id)
+    _tlog(req_id, f"/tts START chars={len(txt)} voice={(voice_id or TTS_DEFAULT_VOICE)}")
+    wav_bytes = await run_tts(txt, voice_id, req_id=req_id, label="/tts")
 
     headers = {
         "X-TTS-Text": _header_safe(txt),
         "X-Voice-Id": _header_safe(voice_id or TTS_DEFAULT_VOICE, 64),
+        "X-Req-Id": _header_safe(req_id, 64),
     }
+
+    _tlog(req_id, f"/tts END total_ms={int((perf_counter() - t_req0) * 1000)}")
     return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
 
 
@@ -368,18 +444,26 @@ async def greet_tts(
     name: str = Form(...),
     voice_id: Optional[str] = Form(None),
 ):
+    req_id = _mk_req_id()
+    t_req0 = perf_counter()
+
     nm = (name or "").strip()
     if not nm:
         raise HTTPException(status_code=400, detail="Empty name")
 
     greet_text = make_random_greeting(nm)
-    wav_bytes = await run_tts(greet_text, voice_id)
+    _tlog(req_id, f"/greet_tts START name={nm!r} chars={len(greet_text)} voice={(voice_id or TTS_DEFAULT_VOICE)}")
+
+    wav_bytes = await run_tts(greet_text, voice_id, req_id=req_id, label="/greet_tts")
 
     headers = {
         "X-Greet-Text": _header_safe(greet_text),
         "X-Name": _header_safe(nm, 64),
         "X-Voice-Id": _header_safe(voice_id or TTS_DEFAULT_VOICE, 64),
+        "X-Req-Id": _header_safe(req_id, 64),
     }
+
+    _tlog(req_id, f"/greet_tts END total_ms={int((perf_counter() - t_req0) * 1000)}")
     return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
 
 
@@ -390,17 +474,22 @@ async def converse(
     return_audio: bool = Form(True),
     voice_id: Optional[str] = Form(None),
 ):
+    req_id = _mk_req_id()
+    t_req0 = perf_counter()
+    _tlog(req_id, f"/converse START session_id={session_id!r} return_audio={return_audio}")
+
     # 1) Decode / normalize
-    t_decode0 = time.time()
+    t_decode0 = perf_counter()
     pcm16k = await decode_wav_16k_mono(audio)
-    decode_ms = int((time.time() - t_decode0) * 1000)
+    decode_ms = int((perf_counter() - t_decode0) * 1000)
 
     # 2) STT
-    t_stt0 = time.time()
+    t_stt0 = perf_counter()
     transcript = await asyncio.to_thread(stt_transcribe, pcm16k)
-    stt_ms = int((time.time() - t_stt0) * 1000)
+    stt_ms = int((perf_counter() - t_stt0) * 1000)
 
     if not transcript:
+        _tlog(req_id, f"/converse END early (no transcript) total_ms={int((perf_counter()-t_req0)*1000)}")
         raise HTTPException(status_code=400, detail="No speech detected. Try a longer clip or speak closer.")
 
     # 3) Session
@@ -409,9 +498,9 @@ async def converse(
     st.messages.append({"role": "user", "content": transcript})
 
     # 4) LLM
-    t_llm0 = time.time()
-    chat_json = await ollama_chat(st.messages)
-    llm_ms = int((time.time() - t_llm0) * 1000)
+    t_llm0 = perf_counter()
+    chat_json = await ollama_chat(st.messages, req_id=req_id)
+    llm_ms = int((perf_counter() - t_llm0) * 1000)
 
     assistant_text = (chat_json.get("message") or {}).get("content", "").strip() or "(no response)"
 
@@ -422,13 +511,17 @@ async def converse(
     tts_ms = None
     audio_b64 = None
     if return_audio:
-        t_tts0 = time.time()
-        wav_bytes = await run_tts(assistant_text, voice_id)
-        tts_ms = int((time.time() - t_tts0) * 1000)
+        t_tts0 = perf_counter()
+        wav_bytes = await run_tts(assistant_text, voice_id, req_id=req_id, label="/converse_full")
+        tts_ms = int((perf_counter() - t_tts0) * 1000)
         audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
+
+    total_ms = int((perf_counter() - t_req0) * 1000)
+    _tlog(req_id, f"/converse END total_ms={total_ms} decode_ms={decode_ms} stt_ms={stt_ms} llm_ms={llm_ms} tts_ms={tts_ms}")
 
     return JSONResponse(
         {
+            "req_id": req_id,
             "session_id": session_id,
             "transcript": transcript,
             "assistant_text": assistant_text,
@@ -454,25 +547,41 @@ async def converse_audio(
     session_id: str = Form("default"),
     voice_id: Optional[str] = Form(None),
 ):
+    req_id = _mk_req_id()
+    t_req0 = perf_counter()
+    _tlog(req_id, f"/converse_audio START session_id={session_id!r}")
+
     pcm16k = await decode_wav_16k_mono(audio)
 
+    t_stt0 = perf_counter()
     transcript = await asyncio.to_thread(stt_transcribe, pcm16k)
+    stt_ms = int((perf_counter() - t_stt0) * 1000)
     if not transcript:
+        _tlog(req_id, f"/converse_audio END early (no transcript) total_ms={int((perf_counter()-t_req0)*1000)}")
         raise HTTPException(status_code=400, detail="No speech detected. Try a longer clip or speak closer.")
 
     st = ensure_session(session_id)
     st.messages = trim_history(st.messages)
     st.messages.append({"role": "user", "content": transcript})
 
-    chat_json = await ollama_chat(st.messages)
+    t_llm0 = perf_counter()
+    chat_json = await ollama_chat(st.messages, req_id=req_id)
+    llm_ms = int((perf_counter() - t_llm0) * 1000)
+
     assistant_text = (chat_json.get("message") or {}).get("content", "").strip() or "(no response)"
 
     st.messages.append({"role": "assistant", "content": assistant_text})
     st.messages = trim_history(st.messages)
 
-    wav_bytes = await run_tts(assistant_text, voice_id)
+    t_tts0 = perf_counter()
+    wav_bytes = await run_tts(assistant_text, voice_id, req_id=req_id, label="/converse_audio")
+    tts_ms = int((perf_counter() - t_tts0) * 1000)
+
+    total_ms = int((perf_counter() - t_req0) * 1000)
+    _tlog(req_id, f"/converse_audio END total_ms={total_ms} stt_ms={stt_ms} llm_ms={llm_ms} tts_ms={tts_ms}")
 
     headers = {
+        "X-Req-Id": _header_safe(req_id, 64),
         "X-Session-Id": _header_safe(session_id, 64),
         "X-Transcript": _header_safe(transcript),
         "X-Assistant-Text": _header_safe(assistant_text),
@@ -489,15 +598,22 @@ async def vision_stub():
 async def transcribe(
     audio: UploadFile = File(...),
 ):
-    t0 = time.time()
-    pcm16k = await decode_wav_16k_mono(audio)
-    decode_ms = int((time.time() - t0) * 1000)
+    req_id = _mk_req_id()
+    t_req0 = perf_counter()
 
-    t1 = time.time()
+    t0 = perf_counter()
+    pcm16k = await decode_wav_16k_mono(audio)
+    decode_ms = int((perf_counter() - t0) * 1000)
+
+    t1 = perf_counter()
     transcript = await asyncio.to_thread(stt_transcribe, pcm16k)
-    stt_ms = int((time.time() - t1) * 1000)
+    stt_ms = int((perf_counter() - t1) * 1000)
+
+    total_ms = int((perf_counter() - t_req0) * 1000)
+    _tlog(req_id, f"/transcribe END total_ms={total_ms} decode_ms={decode_ms} stt_ms={stt_ms} vad={ENABLE_SERVER_VAD}")
 
     return {
+        "req_id": req_id,
         "transcript": transcript,
         "timings_ms": {"decode": decode_ms, "stt": stt_ms, "total": decode_ms + stt_ms},
     }
@@ -509,27 +625,42 @@ async def converse_text_audio(
     session_id: str = Form("default"),
     voice_id: Optional[str] = Form(None),
 ):
+    req_id = _mk_req_id()
+    t_req0 = perf_counter()
+
     st = ensure_session(session_id)
     st.messages = trim_history(st.messages)
 
     user_text = (text or "").strip()
     if not user_text:
         raise HTTPException(status_code=400, detail="Empty text")
+
+    _tlog(req_id, f"/converse_text_audio START session_id={session_id!r} user_chars={len(user_text)}")
     st.messages.append({"role": "user", "content": user_text})
 
-    chat_json = await ollama_chat(st.messages)
+    t_llm0 = perf_counter()
+    chat_json = await ollama_chat(st.messages, req_id=req_id)
+    llm_ms = int((perf_counter() - t_llm0) * 1000)
+
     assistant_text = (chat_json.get("message") or {}).get("content", "").strip() or "(no response)"
     st.messages.append({"role": "assistant", "content": assistant_text})
     st.messages = trim_history(st.messages)
 
-    wav_bytes = await run_tts(assistant_text, voice_id)
+    t_tts0 = perf_counter()
+    wav_bytes = await run_tts(assistant_text, voice_id, req_id=req_id, label="/converse_text_audio")
+    tts_ms = int((perf_counter() - t_tts0) * 1000)
+
+    total_ms = int((perf_counter() - t_req0) * 1000)
+    _tlog(req_id, f"/converse_text_audio END total_ms={total_ms} llm_ms={llm_ms} tts_ms={tts_ms} reply_chars={len(assistant_text)}")
 
     headers = {
+        "X-Req-Id": _header_safe(req_id, 64),
         "X-Session-Id": _header_safe(session_id, 64),
         "X-User-Text": _header_safe(user_text),
         "X-Assistant-Text": _header_safe(assistant_text),
     }
     return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
+
 
 @app.post("/converse_text_audio_chunked")
 async def converse_text_audio_chunked(
@@ -540,103 +671,68 @@ async def converse_text_audio_chunked(
     if not ENABLE_AUDIO_STREAMING:
         raise HTTPException(status_code=404, detail="Chunked audio streaming is disabled (ENABLE_AUDIO_STREAMING=false)")
 
+    req_id = _mk_req_id()
+    t_req0 = perf_counter()
+
     user_text = (text or "").strip()
     if not user_text:
         raise HTTPException(status_code=400, detail="Empty text")
 
-    # --- normal session + LLM flow (same as your existing endpoint) ---
+    _tlog(req_id, f"/converse_text_audio_chunked START session_id={session_id!r} user_chars={len(user_text)} voice={(voice_id or TTS_DEFAULT_VOICE)}")
+
     st = ensure_session(session_id)
     st.messages = trim_history(st.messages)
     st.messages.append({"role": "user", "content": user_text})
 
-    chat_json = await ollama_chat(st.messages)
-    assistant_text = (chat_json.get("message") or {}).get("content", "").strip() or "(no response)"
+    t_llm0 = perf_counter()
+    chat_json = await ollama_chat(st.messages, req_id=req_id)
+    llm_ms = int((perf_counter() - t_llm0) * 1000)
 
+    assistant_text = (chat_json.get("message") or {}).get("content", "").strip() or "(no response)"
     st.messages.append({"role": "assistant", "content": assistant_text})
     st.messages = trim_history(st.messages)
 
-    #chunks = split_into_sentences(assistant_text)
+    t_split0 = perf_counter()
     chunks = split_and_coalesce(assistant_text, min_chars=200, max_chars=420)
+    split_ms = int((perf_counter() - t_split0) * 1000)
+
+    _tlog(req_id, f"/converse_text_audio_chunked prepared llm_ms={llm_ms} split_ms={split_ms} chunks={len(chunks)} reply_chars={len(assistant_text)}")
 
     async def event_stream():
-        # 1) Send a header event so the client knows what’s coming
-        header = {
-            "type": "meta",
-            "session_id": session_id,
-            "voice_id": voice_id,
-            "num_chunks": len(chunks),
-        }
-        yield (json.dumps(header) + "\n").encode("utf-8")
-
-        # 2) For each chunk: call Piper and emit audio immediately
-        for i, chunk_text in enumerate(chunks):
-            wav_bytes = await run_tts(chunk_text, voice_id)  # sequential because of await + your tts_lock
-            payload = {
-                "type": "chunk",
-                "i": i,
-                "text": chunk_text,
-                "wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+        tts_total = 0
+        try:
+            header = {
+                "type": "meta",
+                "req_id": req_id,
+                "session_id": session_id,
+                "voice_id": voice_id,
+                "num_chunks": len(chunks),
+                "llm_ms": llm_ms,
+                "split_ms": split_ms,
             }
-            yield (json.dumps(payload) + "\n").encode("utf-8")
+            yield (json.dumps(header) + "\n").encode("utf-8")
 
-        # 3) Done event
-        yield (json.dumps({"type": "done"}) + "\n").encode("utf-8")
+            for i, chunk_text in enumerate(chunks):
+                wav_bytes, tmeta = await run_tts_timed(chunk_text, voice_id, req_id=req_id, label=f"chunk_{i}")
+                tts_total += tmeta["tts_total"]
+
+                payload = {
+                    "type": "chunk",
+                    "i": i,
+                    "text": chunk_text,
+                    "wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+                    "tts_ms": tmeta["tts_total"],
+                    "tts_lock_wait_ms": tmeta["tts_lock_wait"],
+                    "tts_piper_ms": tmeta["tts_piper"],
+                }
+                yield (json.dumps(payload) + "\n").encode("utf-8")
+
+            yield (json.dumps({"type": "done"}) + "\n").encode("utf-8")
+        finally:
+            total_ms = int((perf_counter() - t_req0) * 1000)
+            _tlog(req_id, f"/converse_text_audio_chunked END total_ms={total_ms} llm_ms={llm_ms} tts_total_ms={tts_total}")
 
     return StreamingResponse(event_stream(), media_type="application/x-ndjson")
-
-
-
-# testing-----
-
-
-
-def split_and_coalesce(text: str, *, min_chars: int = 120, max_chars: int = 280) -> list[str]:
-    """
-    Turn an LLM reply into speakable chunks:
-    - sentence-ish split
-    - then merge tiny fragments (like "1.") into bigger chunks
-    """
-    text = (text or "").strip()
-    if not text:
-        return []
-
-    # 1) rough sentence split
-    parts = re.split(r"(?<=[.!?])\s+", text)
-    parts = [p.strip() for p in parts if p.strip()]
-
-    # 2) coalesce into 120-280 char chunks
-    chunks: list[str] = []
-    buf = ""
-
-    def flush():
-        nonlocal buf
-        if buf.strip():
-            chunks.append(buf.strip())
-        buf = ""
-
-    for p in parts:
-        # If this is a tiny bullet/number fragment, force it to join the next text
-        if re.fullmatch(r"(\d+[\.\)]|[-•\*#])", p) or len(p) < 8:
-            if buf:
-                buf = buf + " " + p
-            else:
-                buf = p
-            continue
-
-        # Normal append
-        candidate = (buf + " " + p).strip() if buf else p
-        if len(candidate) <= max_chars:
-            buf = candidate
-        else:
-            # if buf is still tiny, accept slightly-over chunks rather than splitting awkwardly
-            if buf and len(buf) < min_chars:
-                buf = candidate
-            else:
-                flush()
-                buf = p
-
-    flush()
-    return chunks
 
 
 @app.post("/converse_text_stream")
@@ -647,39 +743,54 @@ async def converse_text_stream(
     if not ENABLE_AUDIO_STREAMING:
         raise HTTPException(status_code=404, detail="Streaming is disabled (ENABLE_AUDIO_STREAMING=false)")
 
+    req_id = _mk_req_id()
+    t_req0 = perf_counter()
+
     user_text = (text or "").strip()
     if not user_text:
         raise HTTPException(status_code=400, detail="Empty text")
 
-    # Normal session + LLM flow (same as /converse_text_audio)
+    _tlog(req_id, f"/converse_text_stream START session_id={session_id!r} user_chars={len(user_text)}")
+
     st = ensure_session(session_id)
     st.messages = trim_history(st.messages)
     st.messages.append({"role": "user", "content": user_text})
 
-    chat_json = await ollama_chat(st.messages)
-    assistant_text = (chat_json.get("message") or {}).get("content", "").strip() or "(no response)"
+    t_llm0 = perf_counter()
+    chat_json = await ollama_chat(st.messages, req_id=req_id)
+    llm_ms = int((perf_counter() - t_llm0) * 1000)
 
+    assistant_text = (chat_json.get("message") or {}).get("content", "").strip() or "(no response)"
     st.messages.append({"role": "assistant", "content": assistant_text})
     st.messages = trim_history(st.messages)
 
-    chunks = split_and_coalesce(assistant_text)
+    t_split0 = perf_counter()
+    chunks = split_and_coalesce(assistant_text)  # keep defaults for text streaming
+    split_ms = int((perf_counter() - t_split0) * 1000)
+
+    _tlog(req_id, f"/converse_text_stream prepared llm_ms={llm_ms} split_ms={split_ms} chunks={len(chunks)} reply_chars={len(assistant_text)}")
 
     async def ndjson_stream():
-        # meta first
-        yield (json.dumps({
-            "type": "meta",
-            "session_id": session_id,
-            "num_chunks": len(chunks),
-        }) + "\n").encode("utf-8")
-
-        # then chunks
-        for i, chunk_text in enumerate(chunks):
+        try:
             yield (json.dumps({
-                "type": "chunk",
-                "i": i,
-                "text": chunk_text,
+                "type": "meta",
+                "req_id": req_id,
+                "session_id": session_id,
+                "num_chunks": len(chunks),
+                "llm_ms": llm_ms,
+                "split_ms": split_ms,
             }) + "\n").encode("utf-8")
 
-        yield (json.dumps({"type": "done"}) + "\n").encode("utf-8")
+            for i, chunk_text in enumerate(chunks):
+                yield (json.dumps({
+                    "type": "chunk",
+                    "i": i,
+                    "text": chunk_text,
+                }) + "\n").encode("utf-8")
+
+            yield (json.dumps({"type": "done"}) + "\n").encode("utf-8")
+        finally:
+            total_ms = int((perf_counter() - t_req0) * 1000)
+            _tlog(req_id, f"/converse_text_stream END total_ms={total_ms} llm_ms={llm_ms} (tts happens via /tts)")
 
     return StreamingResponse(ndjson_stream(), media_type="application/x-ndjson")
