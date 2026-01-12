@@ -5,8 +5,10 @@ Option A: Prefetch next chunk TTS while current chunk plays.
 ADDED:
 - Timer-based "stall" WAVs played locally on the Pi while waiting for first chunk.
   Categories: ack/, think/, working/ under --stall-dir
-- Interrupt / stop stall audio when real chunks begin
-- Diagnostics preserved + extended
+- IMPORTANT CHANGE: Do NOT interrupt stall audio. Let it finish naturally.
+  Once first real chunk arrives, stop scheduling new stall wavs, and wait for the
+  currently-playing stall wav to finish before playing real audio.
+- Diagnostics preserved
 """
 
 import argparse
@@ -57,7 +59,7 @@ def aplay_nonblocking(path: Path, device: Optional[str] = None) -> subprocess.Po
 
 
 def load_stall_wavs(stall_dir: Path) -> Dict[str, List[Path]]:
-    cats = {}
+    cats: Dict[str, List[Path]] = {}
     for cat in ("ack", "think", "working"):
         d = stall_dir / cat
         if d.exists():
@@ -65,19 +67,6 @@ def load_stall_wavs(stall_dir: Path) -> Dict[str, List[Path]]:
             if files:
                 cats[cat] = files
     return cats
-
-def wait_stall_audio_to_finish():
-    """If a stall wav is currently playing, wait for it to finish (no interruption)."""
-    nonlocal stall_proc
-    with stall_proc_lock:
-        p = stall_proc
-    if p and p.poll() is None:
-        # wait outside the lock
-        p.wait()
-    with stall_proc_lock:
-        # clear it if it ended
-        if stall_proc and stall_proc.poll() is not None:
-            stall_proc = None
 
 
 def main():
@@ -93,8 +82,10 @@ def main():
     ap.add_argument("--play-device", default=_none_if_empty(_env("PLAY_DEVICE", "")))
     ap.add_argument("--text", default="", help="If empty, you’ll be prompted")
 
-    # Stall controls
-    ap.add_argument("--stall", action="store_true", default=True, help="Enable stall wavs (default: on)")
+    # Stall controls (default ON, but you can disable via --no-stall)
+    ap.add_argument("--stall", dest="stall", action="store_true", default=True, help="Enable stall wavs (default: on)")
+    ap.add_argument("--no-stall", dest="stall", action="store_false", help="Disable stall wavs")
+
     ap.add_argument("--stall-dir", default=_env("STALL_WAV_DIR", "/home/pi/cosmo/assets/stall_wavs"),
                     help="Directory containing ack/ think/ working/ wav folders")
     ap.add_argument("--stall-t1", type=float, default=float(_env("STALL_T1", "1.0")))
@@ -127,12 +118,17 @@ def main():
     print()
 
     t0 = time.time()
-    first_audio_at = None
-    first_chunk_text_at = None
+    first_audio_at: Optional[float] = None
+    first_chunk_text_at: Optional[float] = None
 
-    # ---- stall wav management ----
-    stall_proc_lock = threading.Lock()
-    stall_proc: Optional[subprocess.Popen] = None
+    # -------------------------
+    # Stall wav management (NO nonlocal; use shared dict state)
+    # -------------------------
+    stall_lock = threading.Lock()
+    stall_state = {
+        "proc": None,          # type: Optional[subprocess.Popen]
+        "disabled": False,     # once first real chunk arrives, disable further stall wav scheduling
+    }
 
     stall_enabled = bool(args.stall)
     stall_dir = Path(args.stall_dir)
@@ -141,34 +137,62 @@ def main():
         print(f"[pi] stall enabled but no wavs found under: {stall_dir} (expected ack/think/working)")
         stall_enabled = False
 
-    # Event set when first real chunk arrives
     got_first_chunk_event = threading.Event()
 
-    def stop_stall_audio():
-        nonlocal stall_proc
-        with stall_proc_lock:
-            if stall_proc and stall_proc.poll() is None:
-                try:
-                    stall_proc.terminate()
-                except Exception:
-                    pass
-            stall_proc = None
+    def _stall_proc_running() -> bool:
+        with stall_lock:
+            p = stall_state["proc"]
+        return bool(p and p.poll() is None)
+
+    def wait_stall_audio_to_finish():
+        """If a stall wav is currently playing, wait for it to finish (no interruption)."""
+        with stall_lock:
+            p = stall_state["proc"]
+
+        if p and p.poll() is None:
+            p.wait()
+
+        # clear if ended
+        with stall_lock:
+            p2 = stall_state["proc"]
+            if p2 and p2.poll() is not None:
+                stall_state["proc"] = None
+
+    def disable_future_stalls():
+        with stall_lock:
+            stall_state["disabled"] = True
+
+    def stop_stall_audio_hard():
+        """
+        Hard stop (used only at program shutdown).
+        We do NOT use this when real chunks begin (to avoid interruption).
+        """
+        with stall_lock:
+            p = stall_state["proc"]
+            stall_state["proc"] = None
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
 
     def play_stall_cat(cat: str):
-        """Play one random wav from category (nonblocking)."""
-        nonlocal stall_proc
+        """Play one random wav from category (nonblocking), but never interrupt an existing one."""
         files = stall_wavs.get(cat) or []
         if not files:
             return
-        wav = random.choice(files)
-        with stall_proc_lock:
-            # stop any previous stall playback to avoid device contention
-            if stall_proc and stall_proc.poll() is None:
-                try:
-                    stall_proc.terminate()
-                except Exception:
-                    pass
-            stall_proc = aplay_nonblocking(wav, device=args.play_device)
+
+        with stall_lock:
+            if stall_state["disabled"]:
+                return
+            p = stall_state["proc"]
+            if p and p.poll() is None:
+                # already playing: do NOT interrupt
+                return
+
+            wav = random.choice(files)
+            stall_state["proc"] = aplay_nonblocking(wav, device=args.play_device)
+
         print(f"[pi] STALL: {cat} -> {wav.name}")
 
     def stall_thread():
@@ -176,13 +200,13 @@ def main():
         Time-based stalling:
           T1: ack
           T2: think
-          T3: working (optional)
+          T3: working
         Limited by --stall-max.
+        Does NOT interrupt currently playing stall wav.
         """
         if not stall_enabled:
             return
 
-        # Play order based on max
         schedule = [("ack", args.stall_t1), ("think", args.stall_t2), ("working", args.stall_t3)]
         plays = 0
 
@@ -190,30 +214,38 @@ def main():
             if plays >= args.stall_max:
                 break
 
-            # wait until time threshold or first chunk arrives
+            # Wait until threshold or first chunk arrives
             while True:
                 if got_first_chunk_event.is_set():
-                    #stop_stall_audio()
+                    disable_future_stalls()
                     return
-                elapsed = time.time() - t0
-                if elapsed >= when:
+                if (time.time() - t0) >= when:
                     break
                 time.sleep(0.03)
 
             if got_first_chunk_event.is_set():
-                stop_stall_audio()
+                disable_future_stalls()
                 return
+
+            # If a stall wav is already playing, let it finish before attempting next.
+            # (But if first chunk arrives while waiting, stop scheduling further.)
+            while _stall_proc_running():
+                if got_first_chunk_event.is_set():
+                    disable_future_stalls()
+                    return
+                time.sleep(0.03)
 
             play_stall_cat(cat)
             plays += 1
 
-        # If we get here, we played max stalling lines. Keep quiet after.
         return
 
     if stall_enabled:
         threading.Thread(target=stall_thread, daemon=True).start()
 
-    # ---- queue for streamed NDJSON messages ----
+    # -------------------------
+    # Stream reader
+    # -------------------------
     msg_q: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=200)
 
     def reader_thread():
@@ -245,7 +277,9 @@ def main():
 
     threading.Thread(target=reader_thread, daemon=True).start()
 
-    # ---- TTS worker (one thread) with its own keep-alive Session ----
+    # -------------------------
+    # TTS worker
+    # -------------------------
     def tts_fetch(i: int, chunk_text: str) -> Tuple[int, str, bytes, float]:
         sess_tts = getattr(tts_fetch, "_sess", None)
         if sess_tts is None:
@@ -279,16 +313,16 @@ def main():
                 continue
             return msg
 
-    # ---- diagnostics state ----
-    prev_play_end = None
+    # -------------------------
+    # diagnostics
+    # -------------------------
+    prev_play_end: Optional[float] = None
     total_tts_time = 0.0
     total_play_time = 0.0
     total_write_time = 0.0
     total_wav_bytes = 0
 
-    next_future = None
-
-    # Prime: wait for first chunk, schedule its TTS
+    # Prime: wait for first chunk
     msg = get_next_chunk_msg()
     if not msg:
         print("[pi] no messages")
@@ -307,13 +341,15 @@ def main():
     if first_chunk_text_at is None:
         first_chunk_text_at = time.time()
         got_first_chunk_event.set()
-        stop_stall_audio()
+        disable_future_stalls()  # stop scheduling new stall wavs
         print(f"[pi] first chunk text at {first_chunk_text_at - t0:.2f}s")
 
+    # Start TTS for chunk 0
     next_future = executor.submit(tts_fetch, i0, t0_text)
 
     try:
         while True:
+            # Wait for current chunk audio
             try:
                 i, chunk_text, wav_bytes, tts_sec = next_future.result()
             except Exception as e:
@@ -353,13 +389,12 @@ def main():
             print(f"\n[pi] chunk {i}: {chunk_text[:80]}{'...' if len(chunk_text) > 80 else ''}")
             print(f"[pi] timings chunk {i}: tts={tts_sec:.2f}s write={write_sec*1000:.1f}ms size={len(wav_bytes)/1024:.1f}KB")
 
-            # Ensure stall audio is not still holding the device
-            stop_stall_audio()
+            # KEY CHANGE: allow any stall wav to finish (no interruption) before playing real audio
+            wait_stall_audio_to_finish()
 
             if msg.get("type") == "done":
                 print(f"[pi] playing last chunk {i}...")
                 t_play0 = time.time()
-                wait_stall_audio_to_finish()
                 aplay_blocking(wav_path, device=args.play_device)
                 play_sec = time.time() - t_play0
                 total_play_time += play_sec
@@ -368,20 +403,16 @@ def main():
                 print("\n[pi] done")
                 break
 
+            # Next chunk exists: schedule its TTS now (overlaps playback)
             assert msg.get("type") == "chunk"
             i_next = int(msg.get("i", 0))
             text_next = (msg.get("text") or "").strip()
 
-            if first_chunk_text_at is None:
-                first_chunk_text_at = time.time()
-                got_first_chunk_event.set()
-                stop_stall_audio()
-
             print(f"[pi] prefetching chunk {i_next} while playing chunk {i}...")
             next_future = executor.submit(tts_fetch, i_next, text_next)
 
+            # Play current chunk (blocks)
             t_play0 = time.time()
-            wait_stall_audio_to_finish()
             aplay_blocking(wav_path, device=args.play_device)
             play_sec = time.time() - t_play0
             total_play_time += play_sec
@@ -395,7 +426,8 @@ def main():
 
     finally:
         executor.shutdown(wait=False)
-        stop_stall_audio()
+        # hard stop any stall audio only at shutdown
+        stop_stall_audio_hard()
 
     total = time.time() - t0
     print("\n========== SUMMARY ==========")
