@@ -2,20 +2,13 @@
 """
 cosmo-audio (v2+) — server-controlled voice + diagnostics + optional LLM streaming
 
-Base behavior:
-- Wake + VAD loop (arecord + webrtcvad) -> /transcribe -> /converse_text_audio -> play
-- ALSO subscribes to MQTT:
-    - cosmo/audio/greet -> calls /greet_tts -> play
-    - cosmo/audio/speech_say -> calls /tts -> play
-- Mutes wake/VAD while playing audio to avoid self-trigger.
-
-Added:
-- --stats: prints summary stats (time to first audio, download times, bytes, playback)
-- --text: one-shot text mode (bypass mic/VAD) to benchmark like stream_test.py
-- --converse-mode:
-    - full   => /converse_text_audio (single wav)
-    - stream => /converse_text_stream (LLM-streamed chunk text) + /tts per chunk
-               Includes Option A prefetch: synth next chunk while current chunk plays.
+Fixes in this version:
+- CONFIRMS + gracefully handles server-side streaming disabled:
+    {"detail":"Streaming is disabled (ENABLE_AUDIO_STREAMING=false)"}
+  * In --text stream mode: prints a clear message and falls back to full mode.
+  * In wake/VAD stream mode: prints a clear message and falls back to full mode.
+- Fixes a subtle bug where cooldown was effectively doubled after streaming.
+- Adds best-effort parsing of {"detail": "..."} error bodies for nicer logs.
 """
 
 import argparse
@@ -34,6 +27,31 @@ import requests
 import webrtcvad
 import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
+
+
+# ---------------- errors + helpers ----------------
+class StreamingDisabledError(RuntimeError):
+    """Raised when server-side audio streaming is disabled."""
+    pass
+
+
+def _extract_error_detail(body_text: str) -> str:
+    """
+    Best-effort parse for {"detail": "..."} error bodies.
+    Returns a readable string even if the body isn't JSON.
+    """
+    try:
+        j = json.loads(body_text or "")
+        if isinstance(j, dict) and "detail" in j:
+            return str(j["detail"])
+    except Exception:
+        pass
+    return (body_text or "").strip()
+
+
+def _is_streaming_disabled_detail(detail: str) -> bool:
+    d = (detail or "")
+    return ("Streaming is disabled" in d) or ("ENABLE_AUDIO_STREAMING=false" in d)
 
 
 # ---------------- env helpers ----------------
@@ -107,7 +125,14 @@ def extract_command_after_wake(transcript: str, wake_word: str) -> Optional[str]
 
 
 # ---------------- server calls (with optional stats) ----------------
-def transcribe(server: str, wav_path: Path, transcribe_path: str, *, sess: requests.Session, stats: bool) -> Tuple[str, Dict[str, Any]]:
+def transcribe(
+    server: str,
+    wav_path: Path,
+    transcribe_path: str,
+    *,
+    sess: requests.Session,
+    stats: bool,
+) -> Tuple[str, Dict[str, Any]]:
     """
     Returns (transcript, meta)
     meta may include timings_ms if server returns them.
@@ -160,7 +185,8 @@ def converse_text_audio_full(
 
     with sess.post(url, data=data, stream=True, timeout=(5, 180)) as r:
         if r.status_code != 200:
-            raise RuntimeError(f"{r.status_code}: {r.text}")
+            detail = _extract_error_detail(r.text)
+            raise RuntimeError(f"{r.status_code}: {detail}")
         req_id = r.headers.get("X-Req-Id") or r.headers.get("x-req-id")
 
         headers_sec = time.perf_counter() - t0
@@ -215,7 +241,8 @@ def tts_text(
 
     with sess.post(url, data=data, stream=True, timeout=(5, 60)) as r:
         if r.status_code != 200:
-            raise RuntimeError(f"{r.status_code}: {r.text}")
+            detail = _extract_error_detail(r.text)
+            raise RuntimeError(f"{r.status_code}: {detail}")
 
         headers_sec = time.perf_counter() - t0
 
@@ -258,18 +285,14 @@ def converse_text_stream_prefetch(
       - POST /converse_text_stream (NDJSON) -> receives chunk text
       - For each chunk: call /tts (WAV) -> play
       - Option A: prefetch next chunk TTS while current chunk plays
-
-    Returns stats dict.
     """
     stream_url = server.rstrip("/") + stream_path
-    tts_url = server.rstrip("/") + tts_path
+    tts_url = server.rstrip("/") + tts_path  # for stats output only
 
-    # Sessions (keep-alive)
     sess_stream = requests.Session()
     sess_tts = requests.Session()
 
     t_start = time.perf_counter()
-
     msg_q: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=300)
     stop_evt = threading.Event()
 
@@ -282,8 +305,27 @@ def converse_text_stream_prefetch(
                 timeout=(5, 180),
             ) as r:
                 if r.status_code != 200:
-                    msg_q.put({"type": "error", "status": r.status_code, "text": r.text})
+                    detail = _extract_error_detail(r.text)
+                    if _is_streaming_disabled_detail(detail):
+                        msg_q.put(
+                            {
+                                "type": "stream_disabled",
+                                "status": r.status_code,
+                                "detail": detail,
+                                "text": r.text,
+                            }
+                        )
+                    else:
+                        msg_q.put(
+                            {
+                                "type": "error",
+                                "status": r.status_code,
+                                "detail": detail,
+                                "text": r.text,
+                            }
+                        )
                     return
+
                 for raw in r.iter_lines(decode_unicode=True):
                     if stop_evt.is_set():
                         return
@@ -298,12 +340,11 @@ def converse_text_stream_prefetch(
                     if msg.get("type") == "done":
                         return
         except Exception as e:
-            msg_q.put({"type": "error", "status": None, "text": str(e)})
+            msg_q.put({"type": "error", "status": None, "detail": str(e), "text": str(e)})
 
     threading.Thread(target=reader, daemon=True).start()
 
-    # Pull until chunk/done/error
-    meta = {}
+    meta: Dict[str, Any] = {}
     first_meta_at = None
     first_chunk_text_at = None
     first_audio_ready_at = None
@@ -317,9 +358,6 @@ def converse_text_stream_prefetch(
         while True:
             msg = msg_q.get()
             mtype = msg.get("type")
-            if mtype == "meta":
-                nonlocal_meta = msg  # just for readability
-                return nonlocal_meta
             if mtype == "warn":
                 if stats:
                     print(f"[audio] warn: {msg.get('text')}")
@@ -328,6 +366,8 @@ def converse_text_stream_prefetch(
 
     # wait for meta or chunk
     msg = get_next_event()
+    if msg.get("type") == "stream_disabled":
+        raise StreamingDisabledError(msg.get("detail") or "Streaming is disabled server-side")
     if msg.get("type") == "error":
         raise RuntimeError(f"stream error: {msg}")
     if msg.get("type") == "meta":
@@ -335,10 +375,12 @@ def converse_text_stream_prefetch(
         meta = msg
         msg = get_next_event()
 
+    if msg.get("type") == "stream_disabled":
+        raise StreamingDisabledError(msg.get("detail") or "Streaming is disabled server-side")
     if msg.get("type") == "error":
         raise RuntimeError(f"stream error: {msg}")
     if msg.get("type") == "done":
-        return {"mode": "stream", "note": "done with no chunks"}
+        return {"mode": "stream", "note": "done with no chunks", "meta": meta, "stream_url": stream_url, "tts_url": tts_url}
 
     if msg.get("type") != "chunk":
         raise RuntimeError(f"unexpected msg: {msg}")
@@ -347,14 +389,13 @@ def converse_text_stream_prefetch(
     i0 = int(msg.get("i", 0))
     t0_text = (msg.get("text") or "").strip()
 
-    # Option A prefetch (single worker)
     from concurrent.futures import ThreadPoolExecutor
-    executor = ThreadPoolExecutor(max_workers=1)
 
     def tts_fetch(i: int, chunk_text: str) -> Tuple[int, str, bytes, Dict[str, Any]]:
         wav, tmeta = tts_text(server, chunk_text, voice_id, tts_path, sess=sess_tts)
         return i, chunk_text, wav, tmeta
 
+    executor = ThreadPoolExecutor(max_workers=1)
     next_future = executor.submit(tts_fetch, i0, t0_text)
 
     try:
@@ -371,6 +412,8 @@ def converse_text_stream_prefetch(
 
             # grab next msg BEFORE playing current
             nxt = get_next_event()
+            if nxt.get("type") == "stream_disabled":
+                raise StreamingDisabledError(nxt.get("detail") or "Streaming is disabled server-side")
             if nxt.get("type") == "error":
                 raise RuntimeError(f"stream error: {nxt}")
 
@@ -384,9 +427,11 @@ def converse_text_stream_prefetch(
             else:
                 raise RuntimeError(f"unexpected msg: {nxt}")
 
-            # play current
             if stats:
-                print(f"[audio] stream chunk {i} chars={len(chunk_text)} tts={tmeta.get('total_sec', 0):.2f}s bytes={len(wav_bytes)}")
+                print(
+                    f"[audio] stream chunk {i} chars={len(chunk_text)} "
+                    f"tts={tmeta.get('total_sec', 0):.2f}s bytes={len(wav_bytes)}"
+                )
 
             if first_play_at is None:
                 first_play_at = time.perf_counter()
@@ -404,10 +449,18 @@ def converse_text_stream_prefetch(
             executor.shutdown(wait=False)
         except Exception:
             pass
+        try:
+            sess_stream.close()
+        except Exception:
+            pass
+        try:
+            sess_tts.close()
+        except Exception:
+            pass
 
     total_sec = time.perf_counter() - t_start
 
-    out = {
+    return {
         "mode": "stream",
         "total_sec": total_sec,
         "time_to_meta_sec": (first_meta_at - t_start) if first_meta_at else None,
@@ -421,7 +474,6 @@ def converse_text_stream_prefetch(
         "tts_url": tts_url,
         "stream_url": stream_url,
     }
-    return out
 
 
 # ---------------- args ----------------
@@ -430,8 +482,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
 
     # server + endpoints
-    ap.add_argument("--server", default=_env("LLM_SERVER_URL", ""),
-                    help="Base URL (defaults to LLM_SERVER_URL)")
+    ap.add_argument("--server", default=_env("LLM_SERVER_URL", ""), help="Base URL (defaults to LLM_SERVER_URL)")
     ap.add_argument("--transcribe-path", default=_env("LLM_TRANSCRIBE_PATH", "/transcribe"))
     ap.add_argument("--converse-path", default=_env("LLM_CONVERSE_TEXT_AUDIO_PATH", "/converse_text_audio"))
     ap.add_argument("--stream-path", default=_env("LLM_CONVERSE_TEXT_STREAM_PATH", "/converse_text_stream"))
@@ -444,8 +495,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # voice/session/wake
     ap.add_argument("--session-id", default=_env("SESSION_ID", "default"))
-    ap.add_argument("--voice-id", default=_none_if_empty(_env("VOICE_ID", "")),
-                    help="Optional voice override (omit to let server choose default voice)")
+    ap.add_argument(
+        "--voice-id",
+        default=_none_if_empty(_env("VOICE_ID", "")),
+        help="Optional voice override (omit to let server choose default voice)",
+    )
     ap.add_argument("--wake-word", default=_env("WAKE_WORD", _env("WAKE_PHRASE", "cosmo")))
     ap.add_argument("--sr", type=int, default=_env_int("SR", _env_int("SAMPLE_RATE", 16000)))
 
@@ -464,11 +518,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mqtt-topic-say", default=_env("MQTT_TOPIC_SPEECH_SAY", "cosmo/audio/speech_say"))
 
     # Diagnostics + benchmarking
-    ap.add_argument("--stats", action="store_true", default=_env("AUDIO_STATS", "false").lower() in ("1", "true", "yes", "on"),
-                    help="Print per-turn summary timings")
+    ap.add_argument(
+        "--stats",
+        action="store_true",
+        default=_env("AUDIO_STATS", "false").lower() in ("1", "true", "yes", "on"),
+        help="Print per-turn summary timings",
+    )
     ap.add_argument("--text", default="", help="One-shot: send text directly (bypass mic/VAD). Plays reply then exits.")
-    ap.add_argument("--converse-mode", choices=["full", "stream"], default=_env("CONVERSE_MODE", "full") or "full",
-                    help="full=/converse_text_audio, stream=/converse_text_stream + /tts per chunk")
+    ap.add_argument(
+        "--converse-mode",
+        choices=["full", "stream"],
+        default=_env("CONVERSE_MODE", "full") or "full",
+        help="full=/converse_text_audio, stream=/converse_text_stream + /tts per chunk",
+    )
 
     return ap
 
@@ -502,66 +564,102 @@ def main():
         sess = requests.Session()
 
         if args.converse_mode == "stream":
-            t0 = time.perf_counter()
-            out = converse_text_stream_prefetch(
-                args.server,
-                q,
-                session_id=args.session_id,
-                stream_path=args.stream_path,
-                tts_path=args.tts_path,
-                voice_id=args.voice_id,
-                play_device=args.play_device,
-                work_dir=work,
-                stats=args.stats,
-            )
-            if args.stats:
-                out2 = dict(out)
-                out2["wall_sec"] = time.perf_counter() - t0
-                # promote a few meta fields if present
-                meta = out.get("meta") or {}
-                if isinstance(meta, dict):
-                    for key in ("req_id", "llm_ms", "first_token_ms", "num_chunks"):
-                        if key in meta:
-                            out2[f"meta_{key}"] = meta.get(key)
-                print_stats("one-shot stream", out2)
-        else:
-            reply_wav = work / "reply_full.wav"
-            t0 = time.perf_counter()
-            meta = converse_text_audio_full(
-                args.server,
-                q,
-                reply_wav,
-                session_id=args.session_id,
-                voice_id=args.voice_id,
-                converse_path=args.converse_path,
-                sess=sess,
-                stats=args.stats,
-            )
-            t_dl = time.perf_counter() - t0
-            t_play0 = time.perf_counter()
-            aplay(reply_wav, device=args.play_device)
-            t_play = time.perf_counter() - t_play0
+            try:
+                t0 = time.perf_counter()
+                out = converse_text_stream_prefetch(
+                    args.server,
+                    q,
+                    session_id=args.session_id,
+                    stream_path=args.stream_path,
+                    tts_path=args.tts_path,
+                    voice_id=args.voice_id,
+                    play_device=args.play_device,
+                    work_dir=work,
+                    stats=args.stats,
+                )
+                if args.stats:
+                    out2 = dict(out)
+                    out2["wall_sec"] = time.perf_counter() - t0
+                    meta = out.get("meta") or {}
+                    if isinstance(meta, dict):
+                        for key in ("req_id", "llm_ms", "first_token_ms", "num_chunks"):
+                            if key in meta:
+                                out2[f"meta_{key}"] = meta.get(key)
+                    print_stats("one-shot stream", out2)
 
-            if args.stats:
-                meta2 = dict(meta)
-                meta2["download_wall_sec"] = t_dl
-                meta2["play_sec"] = t_play
-                meta2["wav_dur_sec"] = wav_duration_seconds(reply_wav)
-                meta2["time_to_first_audio_sec_est"] = meta.get("download_sec")  # first playable audio is after full download
-                print_stats("one-shot full", meta2)
+            except StreamingDisabledError as e:
+                # Graceful: clear message + fallback to full
+                print(f"[audio] Streaming could not be completed: {e}")
+                print("[audio] Server-side streaming is disabled.")
+                print("[audio] Enable ENABLE_AUDIO_STREAMING=true on the server, or use --converse-mode full.")
+                print("[audio] Falling back to full mode now...")
+
+                reply_wav = work / "reply_full.wav"
+                t0 = time.perf_counter()
+                meta = converse_text_audio_full(
+                    args.server,
+                    q,
+                    reply_wav,
+                    session_id=args.session_id,
+                    voice_id=args.voice_id,
+                    converse_path=args.converse_path,
+                    sess=sess,
+                    stats=args.stats,
+                )
+                dl_wall = time.perf_counter() - t0
+                t_play0 = time.perf_counter()
+                aplay(reply_wav, device=args.play_device)
+                t_play = time.perf_counter() - t_play0
+
+                if args.stats:
+                    meta2 = dict(meta)
+                    meta2["download_wall_sec"] = dl_wall
+                    meta2["play_sec"] = t_play
+                    meta2["wav_dur_sec"] = wav_duration_seconds(reply_wav)
+                    meta2["time_to_first_audio_sec_est"] = meta.get("download_sec")
+                    print_stats("one-shot full (fallback)", meta2)
+
+            return
+
+        # one-shot full
+        reply_wav = work / "reply_full.wav"
+        t0 = time.perf_counter()
+        meta = converse_text_audio_full(
+            args.server,
+            q,
+            reply_wav,
+            session_id=args.session_id,
+            voice_id=args.voice_id,
+            converse_path=args.converse_path,
+            sess=sess,
+            stats=args.stats,
+        )
+        t_dl = time.perf_counter() - t0
+        t_play0 = time.perf_counter()
+        aplay(reply_wav, device=args.play_device)
+        t_play = time.perf_counter() - t_play0
+
+        if args.stats:
+            meta2 = dict(meta)
+            meta2["download_wall_sec"] = t_dl
+            meta2["play_sec"] = t_play
+            meta2["wav_dur_sec"] = wav_duration_seconds(reply_wav)
+            meta2["time_to_first_audio_sec_est"] = meta.get("download_sec")
+            print_stats("one-shot full", meta2)
 
         return
 
     # shared mute window (timestamp until which wake/VAD ignores speech)
     mute_until = 0.0
 
-    def set_mute_for_seconds(sec: float):
+    def set_mute_for_seconds(sec: float, *, include_cooldown: bool = True):
         nonlocal mute_until
-        mute_until = time.time() + float(sec) + (args.cooldown_ms / 1000.0)
+        extra = (args.cooldown_ms / 1000.0) if include_cooldown else 0.0
+        mute_until = time.time() + float(sec) + extra
 
     def set_mute_for_playback(wav_path: Path):
         dur = wav_duration_seconds(wav_path)
-        set_mute_for_seconds(dur)
+        set_mute_for_seconds(dur, include_cooldown=True)
 
     # ----- MQTT speaker -----
     sess_mqtt = requests.Session()
@@ -573,7 +671,8 @@ def main():
             data["voice_id"] = voice_id
         with sess_mqtt.post(url, data=data, stream=True, timeout=(5, 60)) as r:
             if r.status_code != 200:
-                raise RuntimeError(f"{r.status_code}: {r.text}")
+                detail = _extract_error_detail(r.text)
+                raise RuntimeError(f"{r.status_code}: {detail}")
             out_wav.write_bytes(r.content)
 
     def tts_say(server: str, text: str, out_wav: Path, voice_id: Optional[str], tts_path: str):
@@ -583,7 +682,8 @@ def main():
             data["voice_id"] = voice_id
         with sess_mqtt.post(url, data=data, stream=True, timeout=(5, 60)) as r:
             if r.status_code != 200:
-                raise RuntimeError(f"{r.status_code}: {r.text}")
+                detail = _extract_error_detail(r.text)
+                raise RuntimeError(f"{r.status_code}: {detail}")
             out_wav.write_bytes(r.content)
 
     def on_connect(client, userdata, flags, reason_code, properties=None):
@@ -704,7 +804,9 @@ def main():
                     stt_meta = {}
                     try:
                         t_stt0 = time.perf_counter()
-                        txt, stt_meta = transcribe(args.server, seg_wav, transcribe_path=args.transcribe_path, sess=sess, stats=args.stats)
+                        txt, stt_meta = transcribe(
+                            args.server, seg_wav, transcribe_path=args.transcribe_path, sess=sess, stats=args.stats
+                        )
                         stt_wall = time.perf_counter() - t_stt0
                     except Exception as e:
                         print(f"[STT error] {e}")
@@ -717,10 +819,10 @@ def main():
                     if txt:
                         cmd = extract_command_after_wake(txt, args.wake_word)
                         if cmd is not None and cmd != "":
-                            print(f"🗣️  Command: {cmd}")
+                            print(f"Command: {cmd}")
 
-                            # "hard mute" during reply generation + playback
-                            set_mute_for_seconds(9999.0)
+                            # Hard mute during reply generation + playback
+                            set_mute_for_seconds(9999.0, include_cooldown=False)
 
                             try:
                                 if args.converse_mode == "stream":
@@ -736,8 +838,8 @@ def main():
                                         work_dir=work,
                                         stats=args.stats,
                                     )
-                                    # cooldown after the streamed reply
-                                    set_mute_for_seconds(args.cooldown_ms / 1000.0)
+                                    # After streaming playback ends, only apply cooldown once
+                                    set_mute_for_seconds(0.0, include_cooldown=True)
 
                                     if args.stats:
                                         meta = out.get("meta") or {}
@@ -779,7 +881,7 @@ def main():
                                     aplay(reply_wav, device=args.play_device)
                                     play_sec = time.perf_counter() - t_play0
 
-                                    set_mute_for_seconds(play_sec)
+                                    set_mute_for_seconds(play_sec, include_cooldown=True)
 
                                     if args.stats:
                                         rows = {
@@ -797,9 +899,31 @@ def main():
                                         }
                                         print_stats("wake turn", rows)
 
+                            except StreamingDisabledError as e:
+                                print(f"[audio] Streaming disabled server-side: {e}")
+                                print("[audio] Falling back to full mode...")
+
+                                try:
+                                    meta = converse_text_audio_full(
+                                        args.server,
+                                        cmd,
+                                        reply_wav,
+                                        session_id=args.session_id,
+                                        voice_id=args.voice_id,
+                                        converse_path=args.converse_path,
+                                        sess=sess,
+                                        stats=args.stats,
+                                    )
+                                    aplay(reply_wav, device=args.play_device)
+                                    set_mute_for_playback(reply_wav)
+                                    if args.stats:
+                                        rows = {"fallback": True, "mode": "full", "req_id": meta.get("req_id")}
+                                        print_stats("fallback full", rows)
+                                except Exception as e2:
+                                    print(f"[Converse fallback error] {e2}")
+
                             except Exception as e:
-                                # if streaming fails (e.g., server has ENABLE_AUDIO_STREAMING=false),
-                                # fall back to full mode so the robot still works.
+                                # Any other streaming failure => fallback
                                 print(f"[Converse error] {e}")
                                 try:
                                     meta = converse_text_audio_full(
@@ -826,7 +950,7 @@ def main():
                     chunk = bytearray()
 
     except KeyboardInterrupt:
-        print("\nBye 👋")
+        print("\nBye")
     finally:
         try:
             mqttc.loop_stop()
@@ -840,7 +964,6 @@ def main():
 
 if __name__ == "__main__":
     main()
-
 
 
 # #!/usr/bin/env python3
