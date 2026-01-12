@@ -73,6 +73,11 @@ def main():
     _load_env()
 
     ap = argparse.ArgumentParser()
+    ap.add_argument("--stall-gap", type=float, default=float(_env("STALL_GAP", "0.6")),
+                    help="Minimum silence between stall clips (seconds)")
+    ap.add_argument("--stall-gap-after-ack", type=float, default=float(_env("STALL_GAP_AFTER_ACK", "0.9")),
+                    help="Extra gap specifically after ack before next stall clip")
+
     ap.add_argument("--server", default=_env("LLM_SERVER_URL", ""), help="Brain base URL (LLM_SERVER_URL)")
     ap.add_argument("--stream-path", default=_env("LLM_CONVERSE_TEXT_STREAM_PATH", "/converse_text_stream"))
     ap.add_argument("--tts-path", default=_env("LLM_TTS_PATH", "/tts"))
@@ -176,45 +181,50 @@ def main():
             except Exception:
                 pass
 
-    def play_stall_cat(cat: str):
-        """Play one random wav from category (nonblocking), but never interrupt an existing one."""
+    def play_stall_cat(cat: str) -> Optional[subprocess.Popen]:
+        """Play one random wav from category (nonblocking). Never interrupt an existing one."""
         files = stall_wavs.get(cat) or []
         if not files:
-            return
+            return None
 
         with stall_lock:
             if stall_state["disabled"]:
-                return
+                return None
             p = stall_state["proc"]
             if p and p.poll() is None:
                 # already playing: do NOT interrupt
-                return
+                return None
 
             wav = random.choice(files)
-            stall_state["proc"] = aplay_nonblocking(wav, device=args.play_device)
+            p = aplay_nonblocking(wav, device=args.play_device)
+            stall_state["proc"] = p
 
         print(f"[pi] STALL: {cat} -> {wav.name}")
+        return p
+
 
     def stall_thread():
-        """
-        Time-based stalling:
-          T1: ack
-          T2: think
-          T3: working
-        Limited by --stall-max.
-        Does NOT interrupt currently playing stall wav.
-        """
         if not stall_enabled:
             return
 
         schedule = [("ack", args.stall_t1), ("think", args.stall_t2), ("working", args.stall_t3)]
         plays = 0
 
+        def sleep_checked(seconds: float) -> bool:
+            """Sleep up to seconds, but exit early if first chunk arrives. Returns True if should exit."""
+            end = time.time() + max(0.0, seconds)
+            while time.time() < end:
+                if got_first_chunk_event.is_set():
+                    disable_future_stalls()
+                    return True
+                time.sleep(0.03)
+            return False
+
         for cat, when in schedule:
             if plays >= args.stall_max:
                 break
 
-            # Wait until threshold or first chunk arrives
+            # wait until time threshold or first chunk arrives
             while True:
                 if got_first_chunk_event.is_set():
                     disable_future_stalls()
@@ -227,18 +237,34 @@ def main():
                 disable_future_stalls()
                 return
 
-            # If a stall wav is already playing, let it finish before attempting next.
-            # (But if first chunk arrives while waiting, stop scheduling further.)
+            # if a stall clip is already playing, do not overlap; wait for it to finish
             while _stall_proc_running():
                 if got_first_chunk_event.is_set():
                     disable_future_stalls()
                     return
                 time.sleep(0.03)
 
-            play_stall_cat(cat)
+            # play the stall clip
+            p = play_stall_cat(cat)
+            if p is None:
+                continue
             plays += 1
 
+            # IMPORTANT: enforce a gap AFTER the clip finishes
+            # Wait for it to finish (but still allow early stop scheduling)
+            while p.poll() is None:
+                if got_first_chunk_event.is_set():
+                    disable_future_stalls()
+                    return
+                time.sleep(0.03)
+
+            # Now insert a little "breathing room" before next stall clip
+            gap = args.stall_gap_after_ack if cat == "ack" else args.stall_gap
+            if sleep_checked(gap):
+                return
+
         return
+
 
     if stall_enabled:
         threading.Thread(target=stall_thread, daemon=True).start()
