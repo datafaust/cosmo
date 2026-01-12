@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import List, Optional
 
 
+SUPPORTED_PREDICATES = {"likes", "dislikes", "prefers"}
+
+
 @dataclass
 class Fact:
     fact_id: int
@@ -29,6 +32,10 @@ class GenericFactStore:
 
     Stores normalized facts like:
       subject_id="fausto", predicate="likes", object_value="potato chips", tags=["food","snack"]
+
+    Adds query helpers:
+      - find_subjects(predicate, object_value): who likes X?
+      - find_objects(subject_id, predicate): what does fausto like?
     """
 
     def __init__(self, db_path: str | Path):
@@ -76,6 +83,27 @@ class GenericFactStore:
                 """
             )
 
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_predicate_object_status
+                ON generic_facts(predicate, object_value, status);
+                """
+            )
+
+    # ---------- Normalization ----------
+
+    @staticmethod
+    def normalize_subject(subject_id: str) -> str:
+        return (subject_id or "").strip().lower()
+
+    @staticmethod
+    def normalize_predicate(predicate: str) -> str:
+        return (predicate or "").strip().lower()
+
+    @staticmethod
+    def normalize_object(object_value: str) -> str:
+        return (object_value or "").strip().lower()
+
     # ---------- Writes ----------
 
     def remember(
@@ -91,16 +119,17 @@ class GenericFactStore:
         now = int(time.time())
         tags = tags or []
 
-        # Normalize lightly (keep v0 simple)
-        subject_id = subject_id.strip()
-        predicate = predicate.strip().lower()
-        object_value = object_value.strip().lower()
+        subject_id = self.normalize_subject(subject_id)
+        predicate = self.normalize_predicate(predicate)
+        object_value = self.normalize_object(object_value)
 
-        if predicate not in {"likes", "dislikes", "prefers"}:
+        if predicate not in SUPPORTED_PREDICATES:
             raise ValueError(f"Unsupported predicate: {predicate}")
 
+        if not subject_id or not object_value:
+            raise ValueError("subject_id and object_value are required")
+
         with self._connect() as conn:
-            # Upsert: if it already exists, reactivate it + update metadata
             conn.execute(
                 """
                 INSERT INTO generic_facts
@@ -138,9 +167,9 @@ class GenericFactStore:
         confidence: str = "explicit",
     ) -> None:
         now = int(time.time())
-        subject_id = subject_id.strip()
-        predicate = predicate.strip().lower()
-        object_value = object_value.strip().lower()
+        subject_id = self.normalize_subject(subject_id)
+        predicate = self.normalize_predicate(predicate)
+        object_value = self.normalize_object(object_value)
 
         with self._connect() as conn:
             conn.execute(
@@ -152,26 +181,6 @@ class GenericFactStore:
                 (source, confidence, now, subject_id, predicate, object_value),
             )
 
-    # Convenience wrappers for our demo
-    def remember_like(self, subject_id: str, thing: str) -> None:
-        self.remember(
-            subject_id=subject_id,
-            predicate="likes",
-            object_value=thing,
-            tags=["food", "snack"],
-            source="explicit",
-            confidence="explicit",
-        )
-
-    def forget_like(self, subject_id: str, thing: str) -> None:
-        self.retract(
-            subject_id=subject_id,
-            predicate="likes",
-            object_value=thing,
-            source="explicit",
-            confidence="explicit",
-        )
-
     # ---------- Reads ----------
 
     def list_facts(
@@ -182,15 +191,17 @@ class GenericFactStore:
         status: str = "active",
         limit: int = 50,
     ) -> List[Fact]:
-        subject_id = subject_id.strip()
+        subject_id = self.normalize_subject(subject_id)
+        status = (status or "active").strip().lower()
+
         params = [subject_id, status]
         where = "subject_id=? AND status=?"
 
         if predicate:
             where += " AND predicate=?"
-            params.append(predicate.strip().lower())
+            params.append(self.normalize_predicate(predicate))
 
-        params.append(limit)
+        params.append(int(limit))
 
         with self._connect() as conn:
             rows = conn.execute(
@@ -208,20 +219,68 @@ class GenericFactStore:
         for r in rows:
             facts.append(
                 Fact(
-                    fact_id=r["fact_id"],
-                    subject_id=r["subject_id"],
-                    predicate=r["predicate"],
-                    object_value=r["object_value"],
-                    tags=json.loads(r["tags_json"]),
-                    status=r["status"],
-                    source=r["source"],
-                    confidence=r["confidence"],
-                    created_ts=r["created_ts"],
-                    updated_ts=r["updated_ts"],
+                    fact_id=int(r["fact_id"]),
+                    subject_id=str(r["subject_id"]),
+                    predicate=str(r["predicate"]),
+                    object_value=str(r["object_value"]),
+                    tags=list(json.loads(r["tags_json"])),
+                    status=str(r["status"]),
+                    source=str(r["source"]),
+                    confidence=str(r["confidence"]),
+                    created_ts=int(r["created_ts"]),
+                    updated_ts=int(r["updated_ts"]),
                 )
             )
         return facts
 
-    def list_likes(self, subject_id: str) -> List[str]:
-        facts = self.list_facts(subject_id=subject_id, predicate="likes", status="active")
-        return [f.object_value for f in facts]
+    def find_subjects(
+        self,
+        *,
+        predicate: str,
+        object_value: str,
+        status: str = "active",
+        limit: int = 50,
+    ) -> List[str]:
+        predicate = self.normalize_predicate(predicate)
+        object_value = self.normalize_object(object_value)
+        status = (status or "active").strip().lower()
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT subject_id
+                FROM generic_facts
+                WHERE predicate=? AND object_value=? AND status=?
+                ORDER BY updated_ts DESC
+                LIMIT ?;
+                """,
+                (predicate, object_value, status, int(limit)),
+            ).fetchall()
+
+        return [str(r["subject_id"]) for r in rows]
+
+    def find_objects(
+        self,
+        *,
+        subject_id: str,
+        predicate: str,
+        status: str = "active",
+        limit: int = 50,
+    ) -> List[str]:
+        subject_id = self.normalize_subject(subject_id)
+        predicate = self.normalize_predicate(predicate)
+        status = (status or "active").strip().lower()
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT object_value
+                FROM generic_facts
+                WHERE subject_id=? AND predicate=? AND status=?
+                ORDER BY updated_ts DESC
+                LIMIT ?;
+                """,
+                (subject_id, predicate, status, int(limit)),
+            ).fetchall()
+
+        return [str(r["object_value"]) for r in rows]
