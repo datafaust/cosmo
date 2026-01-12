@@ -56,13 +56,13 @@ GREET_TEMPLATES_JSON = os.getenv(
 )
 GREET_FALLBACK_TEXT = os.getenv("GREET_FALLBACK_TEXT", "Hello there.")
 
-ENABLE_SERVER_VAD = os.getenv("ENABLE_SERVER_VAD", "false").strip().lower() in ("1", "true", "yes", "on")
+ENABLE_SERVER_VAD = os.getenv("ENABLE_SERVER_VAD", "true").strip().lower() in ("1", "true", "yes", "on")
 
 # Existing flag name kept (it gates your streaming endpoints)
-ENABLE_AUDIO_STREAMING = os.getenv("ENABLE_AUDIO_STREAMING", "false").strip().lower() in ("1", "true", "yes", "on")
+ENABLE_AUDIO_STREAMING = os.getenv("ENABLE_AUDIO_STREAMING", "true").strip().lower() in ("1", "true", "yes", "on")
 
 # New: gate “true LLM streaming” inside /converse_text_stream
-ENABLE_LLM_STREAMING = os.getenv("ENABLE_LLM_STREAMING", "fasle").strip().lower() in ("1", "true", "yes", "on")
+ENABLE_LLM_STREAMING = os.getenv("ENABLE_LLM_STREAMING", "true").strip().lower() in ("1", "true", "yes", "on")
 
 # Streaming chunk tuning (text streaming)
 STREAM_FIRST_MIN_CHARS = int(os.getenv("STREAM_FIRST_MIN_CHARS", "80"))
