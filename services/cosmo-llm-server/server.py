@@ -24,8 +24,14 @@ OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma3:4b")
 SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
-    "You are a concise, helpful robot assistant. Keep replies short unless asked."
+    "You are Cosmo, a helpful robot assistant. Your output will be spoken aloud. "
+    "Write conversational speech with short sentences and short paragraphs. "
+    "No markdown. No bullet points. No numbering. No code blocks. No emojis. "
+    "Use simple words. Avoid parentheticals. Avoid special characters like *, #, -, and /. "
+    "If giving steps, say them as sentences like: 'First, ... Next, ... Finally, ...'. "
+    "Keep answers under 6 sentences unless the user asks for more."
 )
+
 
 # Conversation tuning
 MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "12"))
@@ -549,7 +555,8 @@ async def converse_text_audio_chunked(
     st.messages.append({"role": "assistant", "content": assistant_text})
     st.messages = trim_history(st.messages)
 
-    chunks = split_into_sentences(assistant_text)
+    #chunks = split_into_sentences(assistant_text)
+    chunks = split_and_coalesce(assistant_text, min_chars=200, max_chars=420)
 
     async def event_stream():
         # 1) Send a header event so the client knows what’s coming
@@ -609,7 +616,7 @@ def split_and_coalesce(text: str, *, min_chars: int = 120, max_chars: int = 280)
 
     for p in parts:
         # If this is a tiny bullet/number fragment, force it to join the next text
-        if re.fullmatch(r"(\d+[\.\)]|[-•])", p) or len(p) < 8:
+        if re.fullmatch(r"(\d+[\.\)]|[-•\*#])", p) or len(p) < 8:
             if buf:
                 buf = buf + " " + p
             else:
