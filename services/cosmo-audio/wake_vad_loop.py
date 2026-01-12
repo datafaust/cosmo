@@ -45,6 +45,44 @@ import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
 
 
+#----------------- MQTT Helpers
+
+# ---------------- MQTT publish helpers ----------------
+def publish_transcript(
+    client: mqtt.Client,
+    topic: str,
+    *,
+    text: str,
+    ts: int,
+    raw_transcript: Optional[str] = None,
+    wake_word: Optional[str] = None,
+    source: str = "wake_vad",
+    session_id: Optional[str] = None,
+) -> None:
+    """
+    Publish a transcript/command event for cosmo-brain to consume.
+
+    Expected topic: cosmo/audio/transcript (MQTT_TOPIC_TRANSCRIPT)
+    Payload (minimum): {"text": "...", "ts": 123, "source": "wake_vad"}
+    """
+    payload: Dict[str, Any] = {
+        "text": (text or "").strip(),
+        "ts": int(ts),
+        "source": source,
+    }
+    if raw_transcript is not None:
+        payload["raw_transcript"] = str(raw_transcript)
+    if wake_word:
+        payload["wake_word"] = str(wake_word)
+    if session_id:
+        payload["session_id"] = str(session_id)
+
+    info = client.publish(topic, json.dumps(payload), qos=0, retain=False)
+    if info.rc != mqtt.MQTT_ERR_SUCCESS:
+        print(f"[audio] WARN publish rc={info.rc} topic={topic}")
+
+
+
 # ---------------- errors + helpers ----------------
 class StreamingDisabledError(RuntimeError):
     """Raised when server-side audio streaming is disabled."""
@@ -663,6 +701,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mqtt-port", type=int, default=_env_int("MQTT_PORT", 1883))
     ap.add_argument("--mqtt-topic-greet", default=_env("MQTT_TOPIC_GREET", "cosmo/audio/greet"))
     ap.add_argument("--mqtt-topic-say", default=_env("MQTT_TOPIC_SPEECH_SAY", "cosmo/audio/speech_say"))
+    # --- add this arg in build_arg_parser() under the MQTT section ---
+    ap.add_argument(
+    "--mqtt-topic-transcript",
+    default=_env("MQTT_TOPIC_TRANSCRIPT", "cosmo/audio/transcript"),
+    help="Where to publish transcript events for cosmo-brain (default: cosmo/audio/transcript)",
+    )
+
 
     # Diagnostics + benchmarking
     ap.add_argument("--stats", action="store_true",
@@ -988,6 +1033,16 @@ def main():
                         cmd = extract_command_after_wake(txt, args.wake_word)
                         if cmd is not None and cmd != "":
                             print(f"Command: {cmd}")
+
+                            publish_transcript(
+                                mqttc,
+                                args.mqtt_topic_transcript,
+                                text=cmd,
+                                ts=int(time.time()),
+                                raw_transcript=txt,
+                                wake_word=args.wake_word,
+                                session_id=args.session_id,
+                            )
 
                             # Hard mute during reply generation + playback
                             set_mute_for_seconds(9999.0, include_cooldown=False)
