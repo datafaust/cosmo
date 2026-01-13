@@ -15,6 +15,8 @@ Facts (when FACT_REQUIRE_PREFIX=true):
   Forget:
     - "forget fact fausto likes potato chips"
     - "forget that fausto likes potato chips"
+    - "retract fact fausto likes potato chips"
+    - "delete fact fausto likes potato chips"
 
   Ask:
     - "who likes potato chips?"
@@ -32,7 +34,7 @@ import re
 import time
 import uuid
 import threading
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
 import paho.mqtt.client as mqtt
@@ -280,6 +282,24 @@ def _is_questionish(text: str) -> bool:
     return t.startswith(("who ", "what ", "when ", "where ", "why ", "how "))
 
 
+def _strip_leading_wake(text: str, wake_word: Optional[str]) -> str:
+    """
+    Handles STT artifacts like:
+      "cosmo record fact diana likes apples"
+      "cosmo cosmo record fact diana likes apples"
+    Removes one or more leading wake tokens + punctuation.
+    """
+    t = (text or "").strip()
+    ww = (wake_word or "cosmo").strip().lower()
+    if not ww:
+        return t
+
+    # remove repeated leading wake word tokens
+    pat = re.compile(rf"^\s*(?:{re.escape(ww)}\b[\s,.:;!\-]*)+", re.I)
+    t2 = pat.sub("", t).strip()
+    return t2
+
+
 # Base statement (bare) - excludes who/what/when/where/why/how
 _RE_FACT = re.compile(
     r"^\s*(?!who\b|what\b|when\b|where\b|why\b|how\b)([a-zA-Z][\w'-]*)\s+(likes|dislikes|prefers)\s+(.+?)\s*$",
@@ -358,17 +378,19 @@ def handle_transcript_message(
 ) -> None:
     request_id = (payload.get("request_id") or "").strip()
     corr_id = uuid.uuid4().hex[:12]
-    text = (payload.get("text") or "").strip()
-    ts = int(payload.get("ts") or now_ts())
 
-    if not text:
-        # no-op: do not ack
+    raw_text = (payload.get("text") or "").strip()
+    ts = int(payload.get("ts") or now_ts())
+    if not raw_text:
         return
 
     raw_transcript = payload.get("raw_transcript")
-    wake_word = payload.get("wake_word")
+    wake_word = payload.get("wake_word")  # may be None
     source = (payload.get("source") or "unknown").strip()
     session_id = payload.get("session_id")
+
+    # Important: strip accidental leading wake word(s) before parsing
+    text = _strip_leading_wake(raw_text, wake_word or "cosmo")
 
     rid_note = f" request_id={request_id}" if request_id else ""
     print(f"[brain] transcript @ {ts} source={source} session={session_id!r}:{rid_note} text={text!r}")
@@ -388,6 +410,7 @@ def handle_transcript_message(
     try:
         meta = {
             "text": text,
+            "raw_text": raw_text,
             "raw_transcript": raw_transcript,
             "wake_word": wake_word,
             "source": source,
@@ -421,14 +444,14 @@ def handle_transcript_message(
     )
 
     if not intent:
-        # Explicitly tell audio "not handled" so it can fall back to LLM immediately.
+        # Tell audio: not handled -> ok to fall back to LLM
         ack_handled(False, "none")
         return
 
     itype = intent["type"]
 
     # From here on, brain is handling this transcript (and will speak),
-    # so we must ACK handled=True to prevent wake_vad_loop from falling back to the LLM.
+    # so ACK handled=True to suppress wake_vad_loop LLM fallback.
     ack_handled(True, f"facts_{itype}")
 
     # quick guidance
@@ -503,12 +526,15 @@ def handle_transcript_message(
                 )
             return
 
-        # If we ever get here, it's an unknown intent type; allow LLM fallback next time.
+        # Shouldn't happen; if it does, allow LLM fallback next time by signaling false.
         print(f"[brain] WARN unknown fact intent type: {itype!r}")
+        ack_handled(False, "unknown_intent")
+        return
 
     except Exception as e:
         print(f"[brain] fact intent error: {e}")
         publish_say(client, cfg["TOPIC_SPEECH_SAY"], "Sorry. I could not do that.")
+        # We already acked handled=True for this request_id; keep it that way.
 
 
 # ----------------------------
@@ -681,7 +707,9 @@ def on_message(client, userdata, msg):
             "greet_person",
             ts=ts,
             person_id=person_id,
-            meta_json=json.dumps({"source": "vision", "confidence": confidence, "mode": mode, "display_name": display_name, "corr_id": corr_id}),
+            meta_json=json.dumps(
+                {"source": "vision", "confidence": confidence, "mode": mode, "display_name": display_name, "corr_id": corr_id}
+            ),
         )
 
         if cfg["BRAIN_TELEMETRY_ENABLE"]:
@@ -747,43 +775,31 @@ def main():
         "MQTT_PORT": int(os.getenv("MQTT_PORT", "1883")),
         "MQTT_USERNAME": os.getenv("MQTT_USERNAME", ""),
         "MQTT_PASSWORD": os.getenv("MQTT_PASSWORD", ""),
-
         "SQLITE_PATH": os.getenv("SQLITE_PATH", "./cosmo_brain.db"),
-
         "GREET_COOLDOWN_HOURS": getenv_float("GREET_COOLDOWN_HOURS", 8.0),
         "GREET_MIN_CONFIDENCE": getenv_float("GREET_MIN_CONFIDENCE", 0.0),
         "GREET_PUBLISH_MODE": os.getenv("GREET_PUBLISH_MODE", DEFAULT_GREET_PUBLISH_MODE),
         "VOICE_ID": os.getenv("VOICE_ID", "").strip(),
-
         "TOPIC_FACE_IDENTIFIED": os.getenv("MQTT_TOPIC_FACE_IDENTIFIED", DEFAULT_TOPIC_FACE_IDENTIFIED),
         "TOPIC_FACE_LOST": os.getenv("MQTT_TOPIC_FACE_LOST", DEFAULT_TOPIC_FACE_LOST),
         "TOPIC_TRANSCRIPT": os.getenv("MQTT_TOPIC_TRANSCRIPT", DEFAULT_TOPIC_TRANSCRIPT),
-
         "TOPIC_SPEECH_SAY": os.getenv("MQTT_TOPIC_SPEECH_SAY", DEFAULT_TOPIC_SPEECH_SAY),
         "TOPIC_AUDIO_GREET": os.getenv("MQTT_TOPIC_GREET", DEFAULT_TOPIC_AUDIO_GREET),
-
         "MQTT_SUBSCRIBE_TOPIC": os.getenv("MQTT_SUBSCRIBE_TOPIC", DEFAULT_SUBSCRIBE_TOPIC),
-
         "DEBUG_PRINT_ALL_MESSAGES": getenv_bool("DEBUG_PRINT_ALL_MESSAGES", True),
-
         "PERSON_NAME_MAP": _load_person_name_map(os.getenv("PERSON_NAME_MAP_JSON", "")),
-
         "BRAIN_TELEMETRY_ENABLE": getenv_bool("BRAIN_TELEMETRY_ENABLE", True),
         "BRAIN_TELEMETRY_RETAIN_STATE": getenv_bool("BRAIN_TELEMETRY_RETAIN_STATE", True),
         "BRAIN_STATUS_INTERVAL_S": getenv_int("BRAIN_STATUS_INTERVAL_S", 5),
         "BRAIN_VERSION": os.getenv("BRAIN_VERSION", "2.4.0"),
-
         "TOPIC_BRAIN_STATUS": os.getenv("MQTT_TOPIC_BRAIN_STATUS", DEFAULT_TOPIC_BRAIN_STATUS),
         "TOPIC_BRAIN_STATE": os.getenv("MQTT_TOPIC_BRAIN_STATE", DEFAULT_TOPIC_BRAIN_STATE),
         "TOPIC_BRAIN_EVENT": os.getenv("MQTT_TOPIC_BRAIN_EVENT", DEFAULT_TOPIC_BRAIN_EVENT),
         "TOPIC_BRAIN_DECISION": os.getenv("MQTT_TOPIC_BRAIN_DECISION", DEFAULT_TOPIC_BRAIN_DECISION),
-
         "TOPIC_BRAIN_HANDLED": os.getenv("MQTT_TOPIC_BRAIN_HANDLED", DEFAULT_TOPIC_BRAIN_HANDLED),
-
         # Fact controls
         "FACT_REQUIRE_PREFIX": getenv_bool("FACT_REQUIRE_PREFIX", True),
         "FACT_ALLOW_BARE_STATEMENTS": getenv_bool("FACT_ALLOW_BARE_STATEMENTS", False),
-
         "BRAIN_STARTED_TS": started_ts,
         "_START_MONO": start_mono,
         "_HEARTBEAT_STARTED": False,
