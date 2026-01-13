@@ -310,13 +310,19 @@ _RE_FACT = re.compile(
 _RE_WHO = re.compile(r"^\s*who\s+(likes|dislikes|prefers)\s+(.+?)\s*\??\s*$", re.I)
 _RE_WHAT = re.compile(r"^\s*what\s+does\s+([a-zA-Z][\w'-]*)\s+(like|dislike|prefer)\s*\??\s*$", re.I)
 
-# Explicit command wrappers (expanded)
+# Allow punctuation between the command prefix and the rest, e.g.:
+# "record fact, diana likes apples"
+# "forget fact: diana likes apples"
+# "remember that - diana likes apples"
+_CMD_SEP = r"[\s,.:;!\-]+"
+
 _RE_RECORD_PREFIX = re.compile(
-    r"^\s*(record\s+fact|remember\s+(?:that|fact)|store\s+fact|save\s+fact)\s+(.+?)\s*$",
+    rf"^\s*(record\s+fact|remember\s+(?:that|fact)|store\s+fact|save\s+fact)\s*(?:{_CMD_SEP})\s*(.+?)\s*$",
     re.I,
 )
+
 _RE_FORGET_PREFIX = re.compile(
-    r"^\s*(forget\s+fact|forget\s+that|retract\s+fact|delete\s+fact)\s+(.+?)\s*$",
+    rf"^\s*(forget\s+fact|forget\s+that|retract\s+fact|delete\s+fact)\s*(?:{_CMD_SEP})\s*(.+?)\s*$",
     re.I,
 )
 
