@@ -59,33 +59,27 @@ def publish_transcript(
     wake_word: Optional[str] = None,
     source: str = "wake_vad",
     session_id: Optional[str] = None,
-    request_id: Optional[str] = None
+    request_id: Optional[str] = None,
 ) -> None:
-    """
-    Publish a transcript/command event for cosmo-brain to consume.
-
-    Expected topic: cosmo/audio/transcript (MQTT_TOPIC_TRANSCRIPT)
-    Payload (minimum): {"text": "...", "ts": 123, "source": "wake_vad"}
-    """
-
-    if request_id:
-        payload["request_id"] = str(request_id)
-
     payload: Dict[str, Any] = {
         "text": (text or "").strip(),
         "ts": int(ts),
         "source": source,
     }
+
     if raw_transcript is not None:
         payload["raw_transcript"] = str(raw_transcript)
     if wake_word:
         payload["wake_word"] = str(wake_word)
     if session_id:
         payload["session_id"] = str(session_id)
+    if request_id:
+        payload["request_id"] = str(request_id)
 
     info = client.publish(topic, json.dumps(payload), qos=0, retain=False)
     if info.rc != mqtt.MQTT_ERR_SUCCESS:
         print(f"[audio] WARN publish rc={info.rc} topic={topic}")
+
 
 
 
