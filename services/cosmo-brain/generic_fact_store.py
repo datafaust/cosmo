@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
-
 SUPPORTED_PREDICATES = {"likes", "dislikes", "prefers"}
+_STRIP_CHARS = " \t\r\n\"'`.,!?;:()[]{}"
 
 
 @dataclass
@@ -31,9 +31,9 @@ class GenericFactStore:
     Minimal generic fact store for Cosmo "hybrid memory".
 
     Stores normalized facts like:
-      subject_id="fausto", predicate="likes", object_value="potato chips", tags=["food","snack"]
+      subject_id="fausto", predicate="likes", object_value="potato chips"
 
-    Adds query helpers:
+    Query helpers:
       - find_subjects(predicate, object_value): who likes X?
       - find_objects(subject_id, predicate): what does fausto like?
     """
@@ -68,7 +68,6 @@ class GenericFactStore:
                 """
             )
 
-            # Prevent duplicates: one (subject, predicate, object_value) row
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS uq_fact
@@ -94,15 +93,15 @@ class GenericFactStore:
 
     @staticmethod
     def normalize_subject(subject_id: str) -> str:
-        return (subject_id or "").strip().lower()
+        return (subject_id or "").strip(_STRIP_CHARS).strip().lower()
 
     @staticmethod
     def normalize_predicate(predicate: str) -> str:
-        return (predicate or "").strip().lower()
+        return (predicate or "").strip(_STRIP_CHARS).strip().lower()
 
     @staticmethod
     def normalize_object(object_value: str) -> str:
-        return (object_value or "").strip().lower()
+        return (object_value or "").strip(_STRIP_CHARS).strip().lower()
 
     # ---------- Writes ----------
 
@@ -125,7 +124,6 @@ class GenericFactStore:
 
         if predicate not in SUPPORTED_PREDICATES:
             raise ValueError(f"Unsupported predicate: {predicate}")
-
         if not subject_id or not object_value:
             raise ValueError("subject_id and object_value are required")
 
@@ -167,6 +165,7 @@ class GenericFactStore:
         confidence: str = "explicit",
     ) -> None:
         now = int(time.time())
+
         subject_id = self.normalize_subject(subject_id)
         predicate = self.normalize_predicate(predicate)
         object_value = self.normalize_object(object_value)
@@ -193,6 +192,7 @@ class GenericFactStore:
     ) -> List[Fact]:
         subject_id = self.normalize_subject(subject_id)
         status = (status or "active").strip().lower()
+        limit = int(limit)
 
         params = [subject_id, status]
         where = "subject_id=? AND status=?"
@@ -201,7 +201,7 @@ class GenericFactStore:
             where += " AND predicate=?"
             params.append(self.normalize_predicate(predicate))
 
-        params.append(int(limit))
+        params.append(limit)
 
         with self._connect() as conn:
             rows = conn.execute(
@@ -215,9 +215,9 @@ class GenericFactStore:
                 params,
             ).fetchall()
 
-        facts: List[Fact] = []
+        out: List[Fact] = []
         for r in rows:
-            facts.append(
+            out.append(
                 Fact(
                     fact_id=int(r["fact_id"]),
                     subject_id=str(r["subject_id"]),
@@ -231,7 +231,7 @@ class GenericFactStore:
                     updated_ts=int(r["updated_ts"]),
                 )
             )
-        return facts
+        return out
 
     def find_subjects(
         self,
@@ -244,6 +244,7 @@ class GenericFactStore:
         predicate = self.normalize_predicate(predicate)
         object_value = self.normalize_object(object_value)
         status = (status or "active").strip().lower()
+        limit = int(limit)
 
         with self._connect() as conn:
             rows = conn.execute(
@@ -254,7 +255,7 @@ class GenericFactStore:
                 ORDER BY updated_ts DESC
                 LIMIT ?;
                 """,
-                (predicate, object_value, status, int(limit)),
+                (predicate, object_value, status, limit),
             ).fetchall()
 
         return [str(r["subject_id"]) for r in rows]
@@ -270,6 +271,7 @@ class GenericFactStore:
         subject_id = self.normalize_subject(subject_id)
         predicate = self.normalize_predicate(predicate)
         status = (status or "active").strip().lower()
+        limit = int(limit)
 
         with self._connect() as conn:
             rows = conn.execute(
@@ -280,7 +282,7 @@ class GenericFactStore:
                 ORDER BY updated_ts DESC
                 LIMIT ?;
                 """,
-                (subject_id, predicate, status, int(limit)),
+                (subject_id, predicate, status, limit),
             ).fetchall()
 
         return [str(r["object_value"]) for r in rows]

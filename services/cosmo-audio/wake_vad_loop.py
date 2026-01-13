@@ -38,6 +38,7 @@ import time
 import wave
 from pathlib import Path
 from typing import Optional, Dict, Any, Tuple, List
+import uuid
 
 import requests
 import webrtcvad
@@ -58,6 +59,7 @@ def publish_transcript(
     wake_word: Optional[str] = None,
     source: str = "wake_vad",
     session_id: Optional[str] = None,
+    request_id: Optional[str] = None
 ) -> None:
     """
     Publish a transcript/command event for cosmo-brain to consume.
@@ -65,6 +67,10 @@ def publish_transcript(
     Expected topic: cosmo/audio/transcript (MQTT_TOPIC_TRANSCRIPT)
     Payload (minimum): {"text": "...", "ts": 123, "source": "wake_vad"}
     """
+
+    if request_id:
+        payload["request_id"] = str(request_id)
+
     payload: Dict[str, Any] = {
         "text": (text or "").strip(),
         "ts": int(ts),
@@ -208,6 +214,36 @@ def extract_command_after_wake(transcript: str, wake_word: str) -> Optional[str]
     after = t.split(w, 1)[1].strip(" ,.!?:;")
     return after if after else ""
 
+# ---------------- ack helpers --------------------------------
+
+
+_ack_lock = threading.Lock()
+_ack_events: Dict[str, threading.Event] = {}
+_ack_payloads: Dict[str, Dict[str, Any]] = {}
+
+def ack_register(req_id: str) -> None:
+    ev = threading.Event()
+    with _ack_lock:
+        _ack_events[req_id] = ev
+
+def ack_resolve(req_id: str, payload: Dict[str, Any]) -> None:
+    with _ack_lock:
+        ev = _ack_events.get(req_id)
+        if not ev:
+            return
+        _ack_payloads[req_id] = payload
+        ev.set()
+
+def ack_wait(req_id: str, timeout_s: float) -> Optional[Dict[str, Any]]:
+    with _ack_lock:
+        ev = _ack_events.get(req_id)
+    if not ev:
+        return None
+    ev.wait(timeout_s)
+    with _ack_lock:
+        out = _ack_payloads.pop(req_id, None)
+        _ack_events.pop(req_id, None)
+    return out
 
 # ---------------- server calls (with optional stats) ----------------
 def transcribe(
@@ -708,6 +744,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     help="Where to publish transcript events for cosmo-brain (default: cosmo/audio/transcript)",
     )
 
+    ap.add_argument(
+    "--mqtt-topic-brain-handled",
+    default=_env("MQTT_TOPIC_BRAIN_HANDLED", "cosmo/brain/handled"),
+    help="Brain ACK topic to suppress LLM when brain handles a command",
+    )
+    ap.add_argument(
+        "--brain-ack-timeout-ms",
+        type=int,
+        default=_env_int("BRAIN_ACK_TIMEOUT_MS", 350),
+        help="How long audio waits for brain ACK before calling LLM",
+    )
+
+
 
     # Diagnostics + benchmarking
     ap.add_argument("--stats", action="store_true",
@@ -902,6 +951,7 @@ def main():
 
     def on_connect(client, userdata, flags, reason_code, properties=None):
         print(f"[audio] MQTT connected reason_code={reason_code}")
+        client.subscribe(args.mqtt_topic_brain_handled, qos=0)
         client.subscribe(args.mqtt_topic_greet, qos=0)
         client.subscribe(args.mqtt_topic_say, qos=0)
 
@@ -933,6 +983,13 @@ def main():
                 tts_say(args.server, text=text, out_wav=wav_out, voice_id=args.voice_id, tts_path=args.tts_path)
                 set_mute_for_playback(wav_out)
                 aplay_blocking(wav_out, device=args.play_device)
+
+            elif msg.topic == args.mqtt_topic_brain_handled:
+                req_id = (payload.get("request_id") or "").strip()
+                if req_id:
+                    ack_resolve(req_id, payload)
+                return
+
 
         except Exception as e:
             print(f"[audio] MQTT speak error: {e}")
@@ -1034,6 +1091,9 @@ def main():
                         if cmd is not None and cmd != "":
                             print(f"Command: {cmd}")
 
+                            req_id = uuid.uuid4().hex[:12]
+                            ack_register(req_id)
+
                             publish_transcript(
                                 mqttc,
                                 args.mqtt_topic_transcript,
@@ -1042,9 +1102,22 @@ def main():
                                 raw_transcript=txt,
                                 wake_word=args.wake_word,
                                 session_id=args.session_id,
+                                request_id=req_id,
                             )
 
-                            # Hard mute during reply generation + playback
+                            ack = ack_wait(req_id, timeout_s=(args.brain_ack_timeout_ms / 1000.0))
+
+                            if ack and bool(ack.get("handled")):
+                                # Brain is going to respond via cosmo/audio/speech_say.
+                                # Do NOT hard-mute forever; just a short guard window.
+                                set_mute_for_seconds(0.8, include_cooldown=False)
+                                collecting = False
+                                speech_run = 0
+                                silence_run = 0
+                                buf = bytearray()
+                                continue
+
+                            # Not handled (or timed out) => proceed to LLM like before
                             set_mute_for_seconds(9999.0, include_cooldown=False)
 
                             try:

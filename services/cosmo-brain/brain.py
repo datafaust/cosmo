@@ -2,21 +2,19 @@
 """
 services/cosmo-brain/brain.py
 
-cosmo-brain (v2.2) — greet intent + HUD telemetry + simple fact memory via transcripts
+cosmo-brain (v2.3) — greet intent + HUD telemetry + simple fact memory via transcripts
 
-Adds rule-based "fact memory" from audio transcripts:
+Facts:
+  Write (preferred / unambiguous):
+    - "record fact fausto likes potato chips"
+    - "forget fact fausto likes potato chips"
 
-Remember:
-  - "fausto likes potato chips"
-  - "john prefers vanilla ice cream"
-Forget:
-  - "forget that fausto likes potato chips"
-Ask:
-  - "who likes potato chips?"
-  - "what does fausto like?"
-  - "what does john prefer?"
+  Write (optional / bare statement, can be disabled):
+    - "fausto likes potato chips"
 
-Responses are spoken via MQTT publish to cosmo/audio/speech_say.
+  Ask:
+    - "who likes potato chips?"
+    - "what does fausto like?"
 """
 
 import json
@@ -32,7 +30,6 @@ import paho.mqtt.client as mqtt
 
 from memory import connect, ensure_schema, get_person, upsert_person, log_task, now_ts
 from skills import should_greet, make_greet_action
-
 from generic_fact_store import GenericFactStore
 
 
@@ -47,14 +44,14 @@ DEFAULT_TOPIC_SPEECH_SAY = "cosmo/audio/speech_say"
 DEFAULT_TOPIC_AUDIO_GREET = "cosmo/audio/greet"
 
 DEFAULT_SUBSCRIBE_TOPIC = "cosmo/#"
-
 DEFAULT_GREET_PUBLISH_MODE = "intent"
 
-# Telemetry topics
 DEFAULT_TOPIC_BRAIN_STATUS = "cosmo/brain/status"
 DEFAULT_TOPIC_BRAIN_STATE = "cosmo/brain/state"
 DEFAULT_TOPIC_BRAIN_EVENT = "cosmo/brain/event"
 DEFAULT_TOPIC_BRAIN_DECISION = "cosmo/brain/decision"
+DEFAULT_TOPIC_BRAIN_HANDLED = "cosmo/brain/handled"
+
 
 
 # ----------------------------
@@ -95,11 +92,6 @@ def _safe_preview(b: bytes, max_len: int = 200) -> str:
 
 
 def _load_person_name_map(json_text: str) -> Dict[str, str]:
-    """
-    Optional mapping to control how names are spoken/displayed.
-    Example env:
-      PERSON_NAME_MAP_JSON={"fausto":"Fausto"}
-    """
     if not json_text:
         return {}
     try:
@@ -107,10 +99,10 @@ def _load_person_name_map(json_text: str) -> Dict[str, str]:
         if isinstance(obj, dict):
             out: Dict[str, str] = {}
             for k, v in obj.items():
-                ks = str(k).strip()
+                ks = str(k).strip().lower()
                 vs = str(v).strip()
                 if ks and vs:
-                    out[ks.lower()] = vs
+                    out[ks] = vs
             return out
     except Exception:
         pass
@@ -122,7 +114,6 @@ def _display_name(subject_id: str, cfg: Dict[str, Any]) -> str:
     mapped = (cfg.get("PERSON_NAME_MAP") or {}).get(sid)
     if mapped:
         return mapped
-    # simple title case fallback
     return sid.title() if sid else sid
 
 
@@ -154,6 +145,16 @@ def publish_greet_intent(
     publish_json(client, topic, payload, retain=False)
 
 
+def publish_handled(client: mqtt.Client, topic: str, *, request_id: str, handled: bool, handler: str, ts: int) -> None:
+    publish_json(
+        client,
+        topic,
+        {"request_id": request_id, "handled": bool(handled), "handler": handler, "ts": int(ts)},
+        retain=False,
+    )
+
+
+
 # ----------------------------
 # Telemetry helpers
 # ----------------------------
@@ -178,7 +179,7 @@ def _make_decision(*, decision: str, outcome: str, reason: str, ts: int, corr_id
 
 
 # ----------------------------
-# In-memory presence cache for HUD
+# Presence cache for HUD
 # ----------------------------
 _presence_lock = threading.Lock()
 _presence: Dict[str, Dict[str, Any]] = {}
@@ -209,7 +210,6 @@ def _presence_mark_lost(person_id: str, ts: int, track_id: Optional[int]):
 
 def _build_state_snapshot(db, cooldown_h: float) -> Dict[str, Any]:
     now_i = int(now_ts())
-
     with _presence_lock:
         people = dict(_presence)
 
@@ -253,32 +253,37 @@ def _publish_status_if_enabled(client: mqtt.Client, cfg: Dict[str, Any], started
 
 
 # ----------------------------
-# Fact parsing (v0 rules)
+# Fact parsing (fixes "who likes X" bug + optional prefix)
 # ----------------------------
-_WORD_END = " \t\r\n,.!?;:"
+_STRIP = " \t\r\n,.!?;:()[]{}\"'`"
 
 def _clean_thing(s: str) -> str:
-    return (s or "").strip().strip(_WORD_END).strip()
+    return (s or "").strip().strip(_STRIP).strip()
 
 def _norm_subject(s: str) -> str:
-    return (s or "").strip().strip(_WORD_END).strip().lower()
+    return (s or "").strip().strip(_STRIP).strip().lower()
 
-_RE_REMEMBER = re.compile(r"^\s*([a-zA-Z][\w'-]*)\s+(likes|dislikes|prefers)\s+(.+?)\s*$", re.I)
-_RE_FORGET = re.compile(r"^\s*forget\s+that\s+([a-zA-Z][\w'-]*)\s+(likes|dislikes|prefers)\s+(.+?)\s*$", re.I)
+def _is_questionish(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if t.endswith("?"):
+        return True
+    return t.startswith(("who ", "what ", "when ", "where ", "why ", "how "))
+
+# Base statement (bare) - note: excludes "who/what/..." via (?!who\b|what\b|...)
+_RE_FACT = re.compile(r"^\s*(?!who\b|what\b|when\b|where\b|why\b|how\b)([a-zA-Z][\w'-]*)\s+(likes|dislikes|prefers)\s+(.+?)\s*$", re.I)
+
+# Queries FIRST (important)
 _RE_WHO = re.compile(r"^\s*who\s+(likes|dislikes|prefers)\s+(.+?)\s*\??\s*$", re.I)
 _RE_WHAT = re.compile(r"^\s*what\s+does\s+([a-zA-Z][\w'-]*)\s+(like|dislike|prefer)\s*\??\s*$", re.I)
 
-def _try_parse_fact_intent(text: str) -> Optional[Dict[str, Any]]:
+# Explicit command wrappers
+_RE_RECORD_PREFIX = re.compile(r"^\s*(record\s+fact|remember\s+that)\s+(.+?)\s*$", re.I)
+_RE_FORGET_PREFIX = re.compile(r"^\s*(forget\s+fact|forget\s+that)\s+(.+?)\s*$", re.I)
+
+def _try_parse_fact_intent(text: str, *, require_prefix: bool, allow_bare: bool) -> Optional[Dict[str, Any]]:
     t = (text or "").strip()
 
-    m = _RE_FORGET.match(t)
-    if m:
-        return {"type": "forget", "subject": m.group(1), "predicate": m.group(2), "object": m.group(3)}
-
-    m = _RE_REMEMBER.match(t)
-    if m:
-        return {"type": "remember", "subject": m.group(1), "predicate": m.group(2), "object": m.group(3)}
-
+    # 1) Queries first (prevents "who likes X" being stored)
     m = _RE_WHO.match(t)
     if m:
         return {"type": "query_who", "predicate": m.group(1), "object": m.group(2)}
@@ -288,6 +293,36 @@ def _try_parse_fact_intent(text: str) -> Optional[Dict[str, Any]]:
         base = m.group(2).lower()
         pred = {"like": "likes", "dislike": "dislikes", "prefer": "prefers"}[base]
         return {"type": "query_what", "subject": m.group(1), "predicate": pred}
+
+    # 2) Explicit "forget ..." command
+    m = _RE_FORGET_PREFIX.match(t)
+    if m:
+        rest = m.group(2)
+        m2 = _RE_FACT.match(rest)
+        if not m2:
+            return {"type": "help_forget"}
+        return {"type": "forget", "subject": m2.group(1), "predicate": m2.group(2), "object": m2.group(3)}
+
+    # 3) Explicit "record fact ..." command
+    m = _RE_RECORD_PREFIX.match(t)
+    if m:
+        rest = m.group(2)
+        m2 = _RE_FACT.match(rest)
+        if not m2:
+            return {"type": "help_record"}
+        return {"type": "remember", "subject": m2.group(1), "predicate": m2.group(2), "object": m2.group(3)}
+
+    # 4) Bare statements (optional)
+    if require_prefix:
+        return None
+    if not allow_bare:
+        return None
+    if _is_questionish(t):
+        return None
+
+    m = _RE_FACT.match(t)
+    if m:
+        return {"type": "remember", "subject": m.group(1), "predicate": m.group(2), "object": m.group(3)}
 
     return None
 
@@ -300,21 +335,25 @@ def handle_transcript_message(
     facts: GenericFactStore,
     payload: Dict[str, Any],
 ) -> None:
+    
+    request_id = (payload.get("request_id") or "").strip()
+
+
     corr_id = uuid.uuid4().hex[:12]
     text = (payload.get("text") or "").strip()
     ts = int(payload.get("ts") or now_ts())
+
+    if not text:
+        return
 
     raw_transcript = payload.get("raw_transcript")
     wake_word = payload.get("wake_word")
     source = (payload.get("source") or "unknown").strip()
     session_id = payload.get("session_id")
 
-    if not text:
-        return
-
     print(f"[brain] transcript @ {ts} source={source} session={session_id!r}: {text!r}")
 
-    # persist transcript for audit/debug (best effort)
+    # audit log (best-effort)
     try:
         meta = {
             "text": text,
@@ -328,7 +367,7 @@ def handle_transcript_message(
     except Exception as e:
         print(f"[brain] WARN could not log transcript: {e}")
 
-    # telemetry timeline event
+    # HUD telemetry
     if cfg.get("BRAIN_TELEMETRY_ENABLE", False):
         ev = _make_event(
             event="transcript",
@@ -342,16 +381,32 @@ def handle_transcript_message(
         )
         publish_json(client, cfg["TOPIC_BRAIN_EVENT"], ev, retain=False)
 
-    intent = _try_parse_fact_intent(text)
+    intent = _try_parse_fact_intent(
+        text,
+        require_prefix=cfg["FACT_REQUIRE_PREFIX"],
+        allow_bare=cfg["FACT_ALLOW_BARE_STATEMENTS"],
+    )
     if not intent:
-        return  # not a memory command/query
+        if request_id:
+            publish_handled(client, cfg["TOPIC_BRAIN_HANDLED"], request_id=request_id, handled=False, handler="none", ts=ts)
+        return
+
+
+    itype = intent["type"]
+
+    # quick guidance
+    if itype in ("help_record", "help_forget"):
+        publish_say(
+            client,
+            cfg["TOPIC_SPEECH_SAY"],
+            "Say: record fact fausto likes potato chips. Or ask: who likes potato chips?",
+        )
+        return
 
     try:
-        itype = intent["type"]
-
         if itype == "remember":
             subject_id = _norm_subject(intent["subject"])
-            predicate = intent["predicate"].strip().lower()
+            predicate = (intent["predicate"] or "").strip().lower()
             obj = _clean_thing(intent["object"]).lower()
 
             facts.remember(subject_id=subject_id, predicate=predicate, object_value=obj, tags=["explicit"])
@@ -363,7 +418,7 @@ def handle_transcript_message(
 
         if itype == "forget":
             subject_id = _norm_subject(intent["subject"])
-            predicate = intent["predicate"].strip().lower()
+            predicate = (intent["predicate"] or "").strip().lower()
             obj = _clean_thing(intent["object"]).lower()
 
             facts.retract(subject_id=subject_id, predicate=predicate, object_value=obj)
@@ -374,7 +429,7 @@ def handle_transcript_message(
             return
 
         if itype == "query_who":
-            predicate = intent["predicate"].strip().lower()
+            predicate = (intent["predicate"] or "").strip().lower()
             obj = _clean_thing(intent["object"]).lower()
 
             subjects = facts.find_subjects(predicate=predicate, object_value=obj, limit=10)
@@ -392,7 +447,7 @@ def handle_transcript_message(
 
         if itype == "query_what":
             subject_id = _norm_subject(intent["subject"])
-            predicate = intent["predicate"].strip().lower()
+            predicate = (intent["predicate"] or "").strip().lower()
 
             items = facts.find_objects(subject_id=subject_id, predicate=predicate, limit=10)
             speak_name = _display_name(subject_id, cfg)
@@ -413,7 +468,7 @@ def handle_transcript_message(
 
 
 # ----------------------------
-# MQTT callbacks (Callback API v2)
+# MQTT callbacks
 # ----------------------------
 def on_connect(client, userdata, flags, reason_code, properties):
     cfg = userdata["cfg"]
@@ -423,7 +478,6 @@ def on_connect(client, userdata, flags, reason_code, properties):
     res, mid = client.subscribe(sub_topic, qos=0)
     print(f"[brain] subscribe '{sub_topic}' -> res={res} mid={mid}")
 
-    # explicit subscriptions (clear logs)
     for t in (cfg["TOPIC_FACE_IDENTIFIED"], cfg["TOPIC_FACE_LOST"], cfg["TOPIC_TRANSCRIPT"]):
         res2, mid2 = client.subscribe(t, qos=0)
         print(f"[brain] subscribe '{t}' -> res={res2} mid={mid2}")
@@ -583,9 +637,7 @@ def on_message(client, userdata, msg):
             "greet_person",
             ts=ts,
             person_id=person_id,
-            meta_json=json.dumps(
-                {"source": "vision", "confidence": confidence, "mode": mode, "display_name": display_name, "corr_id": corr_id}
-            ),
+            meta_json=json.dumps({"source": "vision", "confidence": confidence, "mode": mode, "display_name": display_name, "corr_id": corr_id}),
         )
 
         if cfg["BRAIN_TELEMETRY_ENABLE"]:
@@ -622,7 +674,6 @@ def on_message(client, userdata, msg):
             track_i = None
 
         _presence_mark_lost(person_id, ts, track_i)
-
         print(f"[brain] face_lost @ {ts}: person_id={person_id} track_id={track_id}")
 
         if cfg["BRAIN_TELEMETRY_ENABLE"]:
@@ -640,7 +691,6 @@ def on_message(client, userdata, msg):
 
 
 def main():
-    # Load env
     for fn in ("config.env", ".env"):
         if os.path.exists(fn):
             load_dotenv(fn, override=True)
@@ -649,51 +699,49 @@ def main():
     start_mono = time.time()
 
     cfg: Dict[str, Any] = {
-        # MQTT broker
         "MQTT_HOST": os.getenv("MQTT_HOST", "127.0.0.1"),
         "MQTT_PORT": int(os.getenv("MQTT_PORT", "1883")),
         "MQTT_USERNAME": os.getenv("MQTT_USERNAME", ""),
         "MQTT_PASSWORD": os.getenv("MQTT_PASSWORD", ""),
 
-        # SQLite
         "SQLITE_PATH": os.getenv("SQLITE_PATH", "./cosmo_brain.db"),
 
-        # Behavior knobs
         "GREET_COOLDOWN_HOURS": getenv_float("GREET_COOLDOWN_HOURS", 8.0),
         "GREET_MIN_CONFIDENCE": getenv_float("GREET_MIN_CONFIDENCE", 0.0),
         "GREET_PUBLISH_MODE": os.getenv("GREET_PUBLISH_MODE", DEFAULT_GREET_PUBLISH_MODE),
-
-        # Optional: force voice_id passed through to audio/server
         "VOICE_ID": os.getenv("VOICE_ID", "").strip(),
 
-        # Topics (inputs)
         "TOPIC_FACE_IDENTIFIED": os.getenv("MQTT_TOPIC_FACE_IDENTIFIED", DEFAULT_TOPIC_FACE_IDENTIFIED),
         "TOPIC_FACE_LOST": os.getenv("MQTT_TOPIC_FACE_LOST", DEFAULT_TOPIC_FACE_LOST),
         "TOPIC_TRANSCRIPT": os.getenv("MQTT_TOPIC_TRANSCRIPT", DEFAULT_TOPIC_TRANSCRIPT),
 
-        # Topics (actions)
         "TOPIC_SPEECH_SAY": os.getenv("MQTT_TOPIC_SPEECH_SAY", DEFAULT_TOPIC_SPEECH_SAY),
         "TOPIC_AUDIO_GREET": os.getenv("MQTT_TOPIC_GREET", DEFAULT_TOPIC_AUDIO_GREET),
 
-        # Subscription
         "MQTT_SUBSCRIBE_TOPIC": os.getenv("MQTT_SUBSCRIBE_TOPIC", DEFAULT_SUBSCRIBE_TOPIC),
 
-        # Debug
         "DEBUG_PRINT_ALL_MESSAGES": getenv_bool("DEBUG_PRINT_ALL_MESSAGES", True),
 
-        # Name formatting map
         "PERSON_NAME_MAP": _load_person_name_map(os.getenv("PERSON_NAME_MAP_JSON", "")),
 
-        # Telemetry config
         "BRAIN_TELEMETRY_ENABLE": getenv_bool("BRAIN_TELEMETRY_ENABLE", True),
         "BRAIN_TELEMETRY_RETAIN_STATE": getenv_bool("BRAIN_TELEMETRY_RETAIN_STATE", True),
         "BRAIN_STATUS_INTERVAL_S": getenv_int("BRAIN_STATUS_INTERVAL_S", 5),
-        "BRAIN_VERSION": os.getenv("BRAIN_VERSION", "2.2.0"),
+        "BRAIN_VERSION": os.getenv("BRAIN_VERSION", "2.3.0"),
 
         "TOPIC_BRAIN_STATUS": os.getenv("MQTT_TOPIC_BRAIN_STATUS", DEFAULT_TOPIC_BRAIN_STATUS),
         "TOPIC_BRAIN_STATE": os.getenv("MQTT_TOPIC_BRAIN_STATE", DEFAULT_TOPIC_BRAIN_STATE),
         "TOPIC_BRAIN_EVENT": os.getenv("MQTT_TOPIC_BRAIN_EVENT", DEFAULT_TOPIC_BRAIN_EVENT),
         "TOPIC_BRAIN_DECISION": os.getenv("MQTT_TOPIC_BRAIN_DECISION", DEFAULT_TOPIC_BRAIN_DECISION),
+
+        "TOPIC_BRAIN_HANDLED": os.getenv("MQTT_TOPIC_BRAIN_HANDLED", DEFAULT_TOPIC_BRAIN_HANDLED),
+
+
+        # Fact controls
+        # If true: only "record fact ..." and "forget fact ..." can write.
+        "FACT_REQUIRE_PREFIX": getenv_bool("FACT_REQUIRE_PREFIX", True),
+        # If true and FACT_REQUIRE_PREFIX is false: allow "fausto likes X" as a write.
+        "FACT_ALLOW_BARE_STATEMENTS": getenv_bool("FACT_ALLOW_BARE_STATEMENTS", False),
 
         "BRAIN_STARTED_TS": started_ts,
         "_START_MONO": start_mono,
@@ -721,13 +769,10 @@ def main():
     client.on_disconnect = on_disconnect
     client.on_message = on_message
 
+    print(f"[brain] fact_require_prefix={cfg['FACT_REQUIRE_PREFIX']} fact_allow_bare={cfg['FACT_ALLOW_BARE_STATEMENTS']}")
     print(f"[brain] greet_mode={cfg['GREET_PUBLISH_MODE']} greet_topic={cfg['TOPIC_AUDIO_GREET']}")
-    if cfg["BRAIN_TELEMETRY_ENABLE"]:
-        print(f"[brain] telemetry enabled status={cfg['TOPIC_BRAIN_STATUS']} state={cfg['TOPIC_BRAIN_STATE']}")
-    else:
-        print("[brain] telemetry disabled")
-
     print(f"[brain] connecting MQTT {cfg['MQTT_HOST']}:{cfg['MQTT_PORT']}")
+
     client.connect(cfg["MQTT_HOST"], cfg["MQTT_PORT"], keepalive=60)
     client.loop_forever()
 
