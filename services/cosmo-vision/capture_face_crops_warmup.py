@@ -3,8 +3,9 @@ import subprocess
 import time
 import io
 import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, List, Tuple
+from typing import Optional, List, Tuple, Dict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -23,6 +24,7 @@ def clamp(v, lo, hi):
 # ---------------- MJPEG frames ----------------
 SOI = b"\xff\xd8"
 EOI = b"\xff\xd9"
+
 
 def mjpeg_frames(proc, chunk_size=8192, max_buf_bytes=2_000_000):
     """Yield (RGB_frame, raw_jpeg_bytes) decoded from MJPEG stream on proc.stdout."""
@@ -259,7 +261,335 @@ def draw_preview_overlay(
     return np.array(img)
 
 
-def main():
+# ---------------- Public API: run_capture ----------------
+@dataclass
+class CaptureResult:
+    name: str
+    outdir: Path
+    person_dir: Path
+    saved: int
+    count_target: int
+    rejects: Dict[str, int]
+    last_reason: str
+    elapsed_s: float
+    ok: bool  # True if saved >= count_target (or count_target==0)
+    preview_url: Optional[str] = None
+
+
+def run_capture(
+    *,
+    name: str,
+    outdir: str = "enrollments",
+    count: int = 50,
+    warmup: int = 10,
+    save_fps: float = 2.0,
+    detect_every_n: int = 1,
+    width: int = 640,
+    height: int = 480,
+    cam_fps: int = 15,
+    quality: int = 80,
+    min_score: float = 0.70,
+    min_face_px: int = 140,
+    pad_ratio: float = 0.25,
+    min_brightness: float = 45.0,
+    max_brightness: float = 220.0,
+    min_sharpness: float = 60.0,
+    preview: bool = False,
+    preview_host: str = "0.0.0.0",
+    preview_port: int = 8081,
+    preview_overlay: bool = True,
+    preview_every_n: int = 1,
+    preview_quality: int = 70,
+    identify_url: str = "",
+    identify_threshold: float = 0.45,
+    identify_timeout: float = 2.0,
+    identify_jpeg_quality: int = 85,
+    save_known: bool = False,
+    quiet: bool = False,
+) -> CaptureResult:
+    """
+    Capture face crops into outdir/name/.
+
+    This is the import-friendly entrypoint.
+    - Does NOT read sys.argv
+    - Returns a structured CaptureResult
+    - Can still be used by main() for CLI support
+    """
+    if not name or not name.strip():
+        raise ValueError("name must be a non-empty string")
+
+    outdir_p = Path(outdir)
+    person_dir = outdir_p / name
+    person_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        "rpicam-vid",
+        "-t", "0",
+        "--codec", "mjpeg",
+        "--width", str(width),
+        "--height", str(height),
+        "--framerate", str(cam_fps),
+        "--quality", str(quality),
+        "--nopreview",
+        "-o", "-"
+    ]
+
+    if not quiet:
+        print(f"Output folder: {person_dir.resolve()}")
+
+    # Preview server
+    framebuf = FrameBuffer()
+    preview_server = None
+    preview_url = None
+    if preview:
+        preview_server = start_preview_server(framebuf, preview_host, preview_port)
+        preview_url = f"http://<PI_IP>:{preview_port}/"
+        if not quiet:
+            print(f"[PREVIEW] {preview_url}")
+
+    if not quiet:
+        print("Starting rpicam-vid...")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+
+    detector = mp_face.FaceDetection(model_selection=0, min_detection_confidence=min_score)
+
+    # Identify session (optional)
+    session = requests.Session() if identify_url else None
+
+    saved = 0
+    frame_i = 0
+    start_t = time.time()
+    last_save_t = 0.0
+    save_interval = 1.0 / max(save_fps, 0.1)
+
+    rejects = {
+        "no_face": 0, "small_or_low": 0, "dark": 0, "bright": 0, "blurry": 0,
+        "known": 0, "identify_fail": 0
+    }
+    last_reason = "starting..."
+    last_det_boxes: List[Tuple[int, int, int, int, float]] = []
+    last_best_box: Optional[Tuple[int, int, int, int]] = None
+
+    try:
+        for frame_rgb, raw_jpg in mjpeg_frames(proc):
+            now = time.time()
+            elapsed = now - start_t
+            frame_i += 1
+
+            # --- Detection schedule ---
+            ran_detection = (detect_every_n <= 1) or (frame_i % detect_every_n == 0)
+            results = None
+            if ran_detection:
+                results = detector.process(frame_rgb)
+
+                h, w, _ = frame_rgb.shape
+                det_boxes: List[Tuple[int, int, int, int, float]] = []
+                if results.detections:
+                    for det in results.detections:
+                        score = float(det.score[0])
+                        bbox = det.location_data.relative_bounding_box
+                        x = int(bbox.xmin * w)
+                        y = int(bbox.ymin * h)
+                        bw = int(bbox.width * w)
+                        bh = int(bbox.height * h)
+
+                        x0 = clamp(x, 0, w - 1)
+                        y0 = clamp(y, 0, h - 1)
+                        x1 = clamp(x + bw, 0, w)
+                        y1 = clamp(y + bh, 0, h)
+                        det_boxes.append((x0, y0, x1, y1, score))
+
+                last_det_boxes = det_boxes
+
+            # --- Preview update ---
+            if preview and (frame_i % max(1, preview_every_n) == 0):
+                if preview_overlay:
+                    if elapsed < warmup:
+                        status = [f"WARMUP: {int(warmup - elapsed)}s",
+                                  f"Saved: {saved}/{count}",
+                                  f"Last: {last_reason}"]
+                    else:
+                        status = [f"CAPTURE: {saved}/{count}",
+                                  f"Last: {last_reason}",
+                                  f"Rejects: nf={rejects['no_face']} sl={rejects['small_or_low']} "
+                                  f"d={rejects['dark']} b={rejects['bright']} bl={rejects['blurry']} "
+                                  f"k={rejects['known']} idf={rejects['identify_fail']}"]
+                    annotated = draw_preview_overlay(
+                        frame_rgb,
+                        status_lines=status,
+                        det_boxes=last_det_boxes,
+                        best_box=last_best_box,
+                    )
+                    preview_jpg = encode_jpeg_bytes(annotated, quality=preview_quality)
+                else:
+                    preview_jpg = raw_jpg
+
+                framebuf.update(preview_jpg)
+
+            # --- Warmup ---
+            if elapsed < warmup:
+                last_reason = "warming up"
+                continue
+
+            if saved >= count:
+                break
+
+            # Save throttling
+            if (now - last_save_t) < save_interval:
+                last_reason = "save throttle"
+                continue
+
+            if not ran_detection or results is None:
+                last_reason = "skipped detection frame"
+                continue
+
+            h, w, _ = frame_rgb.shape
+            if not results.detections:
+                rejects["no_face"] += 1
+                last_reason = "no face"
+                last_best_box = None
+                continue
+
+            # Build candidates meeting score/size gates (sort by area desc)
+            candidates = []
+            for det in results.detections:
+                score = float(det.score[0])
+                bbox = det.location_data.relative_bounding_box
+                bw = int(bbox.width * w)
+                bh = int(bbox.height * h)
+
+                if score < min_score or bw < min_face_px or bh < min_face_px:
+                    continue
+
+                x = int(bbox.xmin * w)
+                y = int(bbox.ymin * h)
+                pad = int(pad_ratio * max(bw, bh))
+                x0 = clamp(x - pad, 0, w - 1)
+                y0 = clamp(y - pad, 0, h - 1)
+                x1 = clamp(x + bw + pad, 0, w)
+                y1 = clamp(y + bh + pad, 0, h)
+                area = (x1 - x0) * (y1 - y0)
+
+                candidates.append((area, det, (x0, y0, x1, y1)))
+
+            if not candidates:
+                rejects["small_or_low"] += 1
+                last_reason = "face too small/low-score"
+                last_best_box = None
+                continue
+
+            candidates.sort(key=lambda t: t[0], reverse=True)
+
+            saved_this_frame = False
+
+            # Try candidates from biggest → smallest; save first UNKNOWN (or any if save-known)
+            for _, det, (x0, y0, x1, y1) in candidates:
+                crop = frame_rgb[y0:y1, x0:x1]
+                last_best_box = (x0, y0, x1, y1)
+
+                # Quality gates
+                gray = rgb_to_gray_u8(crop)
+                mean_brightness = float(gray.mean())
+                sharpness = laplacian_variance(gray)
+
+                if mean_brightness < min_brightness:
+                    rejects["dark"] += 1
+                    last_reason = f"reject dark (bright={mean_brightness:.1f})"
+                    continue
+                if mean_brightness > max_brightness:
+                    rejects["bright"] += 1
+                    last_reason = f"reject bright (bright={mean_brightness:.1f})"
+                    continue
+                if sharpness < min_sharpness:
+                    rejects["blurry"] += 1
+                    last_reason = f"reject blurry (sharp={sharpness:.1f})"
+                    continue
+
+                # NEW: Identify to skip known faces
+                if session is not None and identify_url:
+                    ident = identify_crop(
+                        session=session,
+                        identify_url=identify_url,
+                        crop_rgb=crop,
+                        threshold=identify_threshold,
+                        track_id=0,
+                        timeout_s=identify_timeout,
+                        jpeg_quality=identify_jpeg_quality,
+                    )
+                    if "error" in ident:
+                        rejects["identify_fail"] += 1
+                        # treat as unknown on network error so you can still collect data
+                        last_reason = f"identify fail -> treating unknown ({ident['error']})"
+                    else:
+                        if ident.get("is_known", False) and not save_known:
+                            rejects["known"] += 1
+                            last_reason = f"skip known: {ident.get('name','?')} (score={ident.get('score',0):.2f})"
+                            # Try the next face in the frame (this is the key feature)
+                            continue
+                        # else unknown or allowed
+                        if ident.get("is_known", False):
+                            last_reason = f"KNOWN allowed: {ident.get('name','?')} ({ident.get('score',0):.2f})"
+                        else:
+                            last_reason = f"UNKNOWN (score={ident.get('score',0):.2f})"
+
+                out_path = person_dir / f"{name}_{saved:04d}.jpg"
+                Image.fromarray(crop).save(out_path, quality=92)
+
+                saved += 1
+                last_save_t = now
+                saved_this_frame = True
+
+                if not quiet:
+                    print(
+                        f"[{saved:03d}/{count}] {out_path.name} "
+                        f"mp_score={float(det.score[0]):.2f} crop={crop.shape} "
+                        f"bright={mean_brightness:.1f} sharp={sharpness:.1f} "
+                        f"reason={last_reason}"
+                    )
+                break
+
+            if not saved_this_frame:
+                # all viable faces were known or rejected
+                if session is not None and identify_url and rejects["known"] > 0:
+                    last_reason = "no unknown face this frame"
+                # otherwise last_reason already set by gate failures
+
+    except KeyboardInterrupt:
+        if not quiet:
+            print("\nStopped by user.")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+        if preview_server is not None:
+            preview_server.shutdown()
+
+    elapsed_s = time.time() - start_t
+    ok = (saved >= count) if count >= 0 else True
+
+    if not quiet:
+        print(f"\nDone. Saved {saved} crops to {person_dir.resolve()}")
+        print("Rejects:", rejects)
+
+    return CaptureResult(
+        name=name,
+        outdir=outdir_p,
+        person_dir=person_dir,
+        saved=saved,
+        count_target=count,
+        rejects=rejects,
+        last_reason=last_reason,
+        elapsed_s=elapsed_s,
+        ok=ok,
+        preview_url=preview_url,
+    )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True, help="Person label (folder name)")
     ap.add_argument("--outdir", default="enrollments", help="Base output directory")
@@ -303,253 +633,47 @@ def main():
     ap.add_argument("--save-known", action="store_true",
                     help="If set, allow saving even if /identify says KNOWN (default: skip KNOWN)")
 
-    args = ap.parse_args()
+    # Optional: reduce stdout spam when importing/embedding
+    ap.add_argument("--quiet", action="store_true", help="Less stdout logging (useful when called from another script)")
+    return ap
 
-    person_dir = Path(args.outdir) / args.name
-    person_dir.mkdir(parents=True, exist_ok=True)
 
-    cmd = [
-        "rpicam-vid",
-        "-t", "0",
-        "--codec", "mjpeg",
-        "--width", str(args.width),
-        "--height", str(args.height),
-        "--framerate", str(args.cam_fps),
-        "--quality", str(args.quality),
-        "--nopreview",
-        "-o", "-"
-    ]
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
 
-    print(f"Output folder: {person_dir.resolve()}")
-
-    # Preview server
-    framebuf = FrameBuffer()
-    preview_server = None
-    if args.preview:
-        preview_server = start_preview_server(framebuf, args.preview_host, args.preview_port)
-        print(f"[PREVIEW] http://<PI_IP>:{args.preview_port}/")
-
-    print("Starting rpicam-vid...")
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
-
-    detector = mp_face.FaceDetection(model_selection=0, min_detection_confidence=args.min_score)
-
-    # Identify session (optional)
-    session = requests.Session() if args.identify_url else None
-
-    saved = 0
-    frame_i = 0
-    start_t = time.time()
-    last_save_t = 0.0
-    save_interval = 1.0 / max(args.save_fps, 0.1)
-
-    rejects = {
-        "no_face": 0, "small_or_low": 0, "dark": 0, "bright": 0, "blurry": 0,
-        "known": 0, "identify_fail": 0
-    }
-    last_reason = "starting..."
-    last_det_boxes: List[Tuple[int, int, int, int, float]] = []
-    last_best_box: Optional[Tuple[int, int, int, int]] = None
-
-    try:
-        for frame_rgb, raw_jpg in mjpeg_frames(proc):
-            now = time.time()
-            elapsed = now - start_t
-            frame_i += 1
-
-            # --- Detection schedule ---
-            ran_detection = (args.detect_every_n <= 1) or (frame_i % args.detect_every_n == 0)
-            results = None
-            if ran_detection:
-                results = detector.process(frame_rgb)
-
-                h, w, _ = frame_rgb.shape
-                det_boxes: List[Tuple[int, int, int, int, float]] = []
-                if results.detections:
-                    for det in results.detections:
-                        score = float(det.score[0])
-                        bbox = det.location_data.relative_bounding_box
-                        x = int(bbox.xmin * w)
-                        y = int(bbox.ymin * h)
-                        bw = int(bbox.width * w)
-                        bh = int(bbox.height * h)
-
-                        x0 = clamp(x, 0, w - 1)
-                        y0 = clamp(y, 0, h - 1)
-                        x1 = clamp(x + bw, 0, w)
-                        y1 = clamp(y + bh, 0, h)
-                        det_boxes.append((x0, y0, x1, y1, score))
-
-                last_det_boxes = det_boxes
-
-            # --- Preview update ---
-            if args.preview and (frame_i % max(1, args.preview_every_n) == 0):
-                if args.preview_overlay:
-                    if elapsed < args.warmup:
-                        status = [f"WARMUP: {int(args.warmup - elapsed)}s",
-                                  f"Saved: {saved}/{args.count}",
-                                  f"Last: {last_reason}"]
-                    else:
-                        status = [f"CAPTURE: {saved}/{args.count}",
-                                  f"Last: {last_reason}",
-                                  f"Rejects: nf={rejects['no_face']} sl={rejects['small_or_low']} "
-                                  f"d={rejects['dark']} b={rejects['bright']} bl={rejects['blurry']} "
-                                  f"k={rejects['known']} idf={rejects['identify_fail']}"]
-                    annotated = draw_preview_overlay(
-                        frame_rgb,
-                        status_lines=status,
-                        det_boxes=last_det_boxes,
-                        best_box=last_best_box,
-                    )
-                    preview_jpg = encode_jpeg_bytes(annotated, quality=args.preview_quality)
-                else:
-                    preview_jpg = raw_jpg
-
-                framebuf.update(preview_jpg)
-
-            # --- Warmup ---
-            if elapsed < args.warmup:
-                last_reason = "warming up"
-                continue
-
-            if saved >= args.count:
-                break
-
-            # Save throttling
-            if (now - last_save_t) < save_interval:
-                last_reason = "save throttle"
-                continue
-
-            if not ran_detection or results is None:
-                last_reason = "skipped detection frame"
-                continue
-
-            h, w, _ = frame_rgb.shape
-            if not results.detections:
-                rejects["no_face"] += 1
-                last_reason = "no face"
-                last_best_box = None
-                continue
-
-            # Build candidates meeting score/size gates (sort by area desc)
-            candidates = []
-            for det in results.detections:
-                score = float(det.score[0])
-                bbox = det.location_data.relative_bounding_box
-                bw = int(bbox.width * w)
-                bh = int(bbox.height * h)
-
-                if score < args.min_score or bw < args.min_face_px or bh < args.min_face_px:
-                    continue
-
-                x = int(bbox.xmin * w)
-                y = int(bbox.ymin * h)
-                pad = int(args.pad_ratio * max(bw, bh))
-                x0 = clamp(x - pad, 0, w - 1)
-                y0 = clamp(y - pad, 0, h - 1)
-                x1 = clamp(x + bw + pad, 0, w)
-                y1 = clamp(y + bh + pad, 0, h)
-                area = (x1 - x0) * (y1 - y0)
-
-                candidates.append((area, det, (x0, y0, x1, y1)))
-
-            if not candidates:
-                rejects["small_or_low"] += 1
-                last_reason = "face too small/low-score"
-                last_best_box = None
-                continue
-
-            candidates.sort(key=lambda t: t[0], reverse=True)
-
-            saved_this_frame = False
-
-            # Try candidates from biggest → smallest; save first UNKNOWN (or any if save-known)
-            for _, det, (x0, y0, x1, y1) in candidates:
-                crop = frame_rgb[y0:y1, x0:x1]
-                last_best_box = (x0, y0, x1, y1)
-
-                # Quality gates
-                gray = rgb_to_gray_u8(crop)
-                mean_brightness = float(gray.mean())
-                sharpness = laplacian_variance(gray)
-
-                if mean_brightness < args.min_brightness:
-                    rejects["dark"] += 1
-                    last_reason = f"reject dark (bright={mean_brightness:.1f})"
-                    continue
-                if mean_brightness > args.max_brightness:
-                    rejects["bright"] += 1
-                    last_reason = f"reject bright (bright={mean_brightness:.1f})"
-                    continue
-                if sharpness < args.min_sharpness:
-                    rejects["blurry"] += 1
-                    last_reason = f"reject blurry (sharp={sharpness:.1f})"
-                    continue
-
-                # NEW: Identify to skip known faces
-                if session is not None and args.identify_url:
-                    ident = identify_crop(
-                        session=session,
-                        identify_url=args.identify_url,
-                        crop_rgb=crop,
-                        threshold=args.identify_threshold,
-                        track_id=0,
-                        timeout_s=args.identify_timeout,
-                        jpeg_quality=args.identify_jpeg_quality,
-                    )
-                    if "error" in ident:
-                        rejects["identify_fail"] += 1
-                        # treat as unknown on network error so you can still collect data
-                        last_reason = f"identify fail -> treating unknown ({ident['error']})"
-                    else:
-                        if ident.get("is_known", False) and not args.save_known:
-                            rejects["known"] += 1
-                            last_reason = f"skip known: {ident.get('name','?')} (score={ident.get('score',0):.2f})"
-                            # Try the next face in the frame (this is the key feature)
-                            continue
-                        # else unknown or allowed
-                        if ident.get("is_known", False):
-                            last_reason = f"KNOWN allowed: {ident.get('name','?')} ({ident.get('score',0):.2f})"
-                        else:
-                            last_reason = f"UNKNOWN (score={ident.get('score',0):.2f})"
-
-                out_path = person_dir / f"{args.name}_{saved:04d}.jpg"
-                Image.fromarray(crop).save(out_path, quality=92)
-
-                saved += 1
-                last_save_t = now
-                saved_this_frame = True
-
-                print(
-                    f"[{saved:03d}/{args.count}] {out_path.name} "
-                    f"mp_score={float(det.score[0]):.2f} crop={crop.shape} "
-                    f"bright={mean_brightness:.1f} sharp={sharpness:.1f} "
-                    f"reason={last_reason}"
-                )
-                break
-
-            if not saved_this_frame:
-                # all viable faces were known or rejected
-                if session is not None and args.identify_url and rejects["known"] > 0:
-                    last_reason = "no unknown face this frame"
-                # otherwise last_reason already set by gate failures
-
-    except KeyboardInterrupt:
-        print("\nStopped by user.")
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-
-        if preview_server is not None:
-            preview_server.shutdown()
-
-    print(f"\nDone. Saved {saved} crops to {person_dir.resolve()}")
-    print("Rejects:", rejects)
+    res = run_capture(
+        name=args.name,
+        outdir=args.outdir,
+        count=args.count,
+        warmup=args.warmup,
+        save_fps=args.save_fps,
+        detect_every_n=args.detect_every_n,
+        width=args.width,
+        height=args.height,
+        cam_fps=args.cam_fps,
+        quality=args.quality,
+        min_score=args.min_score,
+        min_face_px=args.min_face_px,
+        pad_ratio=args.pad_ratio,
+        min_brightness=args.min_brightness,
+        max_brightness=args.max_brightness,
+        min_sharpness=args.min_sharpness,
+        preview=args.preview,
+        preview_host=args.preview_host,
+        preview_port=args.preview_port,
+        preview_overlay=args.preview_overlay,
+        preview_every_n=args.preview_every_n,
+        preview_quality=args.preview_quality,
+        identify_url=args.identify_url,
+        identify_threshold=args.identify_threshold,
+        identify_timeout=args.identify_timeout,
+        identify_jpeg_quality=args.identify_jpeg_quality,
+        save_known=args.save_known,
+        quiet=args.quiet,
+    )
+    return 0 if res.ok else 2
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -1,0 +1,141 @@
+# orchestrate enrollment (capture -> validate -> upload)
+
+from pathlib import Path
+import argparse
+import random
+from PIL import Image
+import requests
+
+from capture_face_crops_warmup import run_capture
+
+FACES_SERVER_URL = "http://10.2.1.137:8008"
+
+
+def validate_local(name, outdir="enrollments", expected_count=50, sample_frac=0.20):
+    person_dir = Path(outdir) / name
+
+    if not person_dir.is_dir():
+        return {"status": 400, "reason": "missing_directory", "path": str(person_dir)}
+
+    jpg_files = sorted(list(person_dir.glob("*.jpg")) + list(person_dir.glob("*.jpeg")))
+    jpg_count = len(jpg_files)
+
+    if jpg_count != expected_count:
+        return {
+            "status": 400,
+            "reason": "wrong_file_count",
+            "expected": expected_count,
+            "found": jpg_count,
+            "path": str(person_dir),
+        }
+
+    last_files = jpg_files[-5:]
+    k = int(jpg_count * sample_frac)
+    k = max(1, min(k, jpg_count))
+    sample_files = random.sample(jpg_files, k)
+
+    to_check = list(dict.fromkeys(last_files + sample_files))
+
+    errors = []
+    for path in to_check:
+        try:
+            img = Image.open(path)
+            img.verify()
+            img.close()
+        except Exception as e:
+            errors.append({"file": str(path), "error": str(e)})
+
+    if errors:
+        return {"status": 400, "reason": "corrupt_images", "errors": errors, "path": str(person_dir)}
+
+    return {"status": 200, "reason": "ok", "count": jpg_count, "path": str(person_dir)}
+
+
+def uploader(name, outdir="enrollments"):
+    person_dir = Path(outdir) / name
+    jpg_files = sorted(list(person_dir.glob("*.jpg")) + list(person_dir.glob("*.jpeg")))
+
+    files_to_close = []
+    try:
+        files = []
+        for p in jpg_files:
+            f = open(p, "rb")
+            files_to_close.append(f)
+            files.append(("images", (p.name, f, "image/jpeg")))
+
+        r = requests.post(
+            f"{FACES_SERVER_URL}/enroll",
+            data={"name": name},
+            files=files,
+            timeout=60,
+        )
+
+        if r.status_code != 200:
+            return {
+                "status": 400,
+                "reason": "server_error",
+                "http_status": r.status_code,
+                "body": r.text,
+            }
+
+        return {"status": 200, "result": r.json()}
+
+    except Exception as e:
+        return {"status": 400, "reason": str(e)}
+
+    finally:
+        for f in files_to_close:
+            try:
+                f.close()
+            except Exception:
+                pass
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--name", required=True, help="Person name/label")
+    ap.add_argument("--outdir", default="enrollments")
+    ap.add_argument("--count", type=int, default=50)
+    ap.add_argument("--warmup", type=int, default=10)
+    ap.add_argument("--preview", action="store_true")
+    args = ap.parse_args()
+
+    print(f"[ENROLL] starting capture for name='{args.name}'")
+    cap = run_capture(
+        name=args.name,
+        outdir=args.outdir,
+        count=args.count,
+        warmup=args.warmup,
+        preview=args.preview,
+        quiet=False,
+    )
+
+    if not cap.ok:
+        print(f"[ENROLL] capture failed (saved={cap.saved}/{cap.count_target}) last_reason='{cap.last_reason}'")
+        print(f"[ENROLL] rejects={cap.rejects}")
+        return
+
+    print("[ENROLL] capture complete, running local validation...")
+    res_val = validate_local(name=args.name, outdir=args.outdir, expected_count=cap.count_target)
+
+    if res_val["status"] != 200:
+        print(f"[ENROLL] local validation failed: {res_val}")
+        return
+
+    print("[ENROLL] uploading to face server...")
+    res_up = uploader(name=args.name, outdir=args.outdir)
+
+    if res_up["status"] != 200:
+        print(f"[ENROLL] upload/enroll failed: {res_up}")
+        return
+
+    result = res_up.get("result", {})
+    print(
+        f"[ENROLL] success: name={result.get('name')} "
+        f"embeddings_added={result.get('embeddings_added')} failed={result.get('failed')} "
+        f"person_id={result.get('person_id')}"
+    )
+
+
+if __name__ == "__main__":
+    main()
