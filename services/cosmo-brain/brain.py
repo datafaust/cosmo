@@ -516,7 +516,7 @@ def handle_transcript_message(
             publish_say(
                 client,
                 cfg["TOPIC_SPEECH_SAY"],
-                "Say: adding new person Juan.",
+                "Say: new person Juan.",
             )
             return
 
@@ -524,7 +524,7 @@ def handle_transcript_message(
             name = (enroll_intent.get("name") or "").strip()
             if not name:
                 # Defensive: if parser ever yields empty name, guide instead
-                publish_say(client, cfg["TOPIC_SPEECH_SAY"], "Say: enroll person Juan.")
+                publish_say(client, cfg["TOPIC_SPEECH_SAY"], "Say: new person Juan.")
                 return
 
             person_id = _norm_person_id(name)
@@ -541,7 +541,7 @@ def handle_transcript_message(
                 corr_id=corr_id,
             )
 
-            publish_say(client, cfg["TOPIC_SPEECH_SAY"], f"Okay. Starting enrollment for {display_name}.")
+            publish_say(client, cfg["TOPIC_SPEECH_SAY"], f"Okay. Adding new person {display_name}.")
             log_task(
                 db,
                 "vision_enroll_request",
