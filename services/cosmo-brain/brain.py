@@ -361,9 +361,10 @@ _RE_FORGET_PREFIX = re.compile(
 
 _RE_ENROLL = re.compile(r"^\s*([a-zA-Z][a-zA-Z\s'-]{0,63})\s*$")
 _RE_ENROLL_PREFIX = re.compile(
-    rf"^\s*enroll\s+person(?:{_CMD_SEP})\s*(.+?)\s*$",
+    rf"^\s*(?:enroll|new)\s+person(?:{_CMD_SEP})\s*(.+?)\s*$",
     re.I,
 )
+
 
 
 
@@ -515,7 +516,7 @@ def handle_transcript_message(
             publish_say(
                 client,
                 cfg["TOPIC_SPEECH_SAY"],
-                "Say: enroll person Juan.",
+                "Say: adding new person Juan.",
             )
             return
 
