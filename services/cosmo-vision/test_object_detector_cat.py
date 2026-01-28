@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """
-CPU-friendlier standalone cat object detection preview (Pi 4)
+Cat detector + tracker preview (Pi 4)
 
-Key optimizations:
-- Parse MJPEG and yield raw JPEG bytes (no RGB decode every frame)
-- Only decode JPEG -> RGB when running detector
-- Stream raw JPEG between detections for smooth preview at low CPU
-- Disable PIL JPEG optimize (optimize=False) for cheaper re-encode
-- Optional category_allowlist=['cat'] + max_results=1
+- Captures camera via rpicam-vid (MJPEG to stdout)
+- Runs MediaPipe ObjectDetector occasionally (every N frames) to re-acquire cat bbox
+- Uses an OpenCV tracker (default MOSSE) to update bbox on every frame (no blinking)
+- Serves MJPEG preview:
+    http://<PI_IP>:8091/
+    http://<PI_IP>:8091/stream.mjpg
+    http://<PI_IP>:8091/snapshot.jpg
+
+Notes:
+- Tracking requires decoding frames (CPU cost), so keep resolution modest (e.g., 426x240).
+- MOSSE is fastest but can drift; periodic re-detect keeps it stable.
 """
 
 import argparse
-import io
 import subprocess
 import threading
 import time
@@ -19,8 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 from typing import Optional, Tuple
 
+import cv2
 import numpy as np
-from PIL import Image, ImageDraw
 
 import mediapipe as mp
 from mediapipe.tasks import python
@@ -32,9 +36,6 @@ EOI = b"\xff\xd9"
 
 # ---------------- MJPEG parsing (NO decode) ----------------
 def mjpeg_jpegs_from_proc(proc, chunk_size=8192, max_buf_bytes=2_000_000):
-    """
-    Generator yielding raw JPEG bytes from an MJPEG byte stream on proc.stdout.
-    """
     buf = bytearray()
     while True:
         chunk = proc.stdout.read(chunk_size)
@@ -60,16 +61,17 @@ def mjpeg_jpegs_from_proc(proc, chunk_size=8192, max_buf_bytes=2_000_000):
             yield jpg
 
 
-def decode_jpeg_to_rgb(jpg_bytes: bytes) -> np.ndarray:
-    img = Image.open(io.BytesIO(jpg_bytes)).convert("RGB")
-    return np.array(img)
+def decode_jpeg_to_bgr(jpg_bytes: bytes) -> Optional[np.ndarray]:
+    arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)  # BGR
+    return img
 
 
-def encode_jpeg(rgb: np.ndarray, quality: int = 65, optimize: bool = False) -> bytes:
-    im = Image.fromarray(rgb)
-    bio = io.BytesIO()
-    im.save(bio, format="JPEG", quality=quality, optimize=optimize)
-    return bio.getvalue()
+def encode_bgr_to_jpeg(bgr: np.ndarray, quality: int = 60) -> bytes:
+    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    if not ok:
+        return b""
+    return buf.tobytes()
 
 
 # ---------------- Preview server ----------------
@@ -101,9 +103,9 @@ def make_preview_handler(framebuf: FrameBuffer):
                 html = ("""
 <!doctype html>
 <html>
-  <head><meta charset="utf-8"><title>Cosmo Cat Detector</title></head>
+  <head><meta charset="utf-8"><title>Cosmo Cat Detector + Tracker</title></head>
   <body style="margin:0;background:#111;color:#ddd;font-family:sans-serif">
-    <div style="padding:10px">Cosmo Cat Detector (raw stream + periodic annotated frames)</div>
+    <div style="padding:10px">Cosmo Cat Detector + Tracker (smooth bbox)</div>
     <img src="/stream.mjpg" style="max-width:100vw;max-height:90vh;display:block;margin:auto"/>
     <div style="padding:10px;font-size:12px;opacity:0.7">
       <a href="/stream.mjpg" style="color:#8cf">/stream.mjpg</a> |
@@ -145,7 +147,6 @@ def make_preview_handler(framebuf: FrameBuffer):
                         if not jpg:
                             continue
                         last_seq = seq
-
                         self.wfile.write(b"--frame\r\n")
                         self.wfile.write(b"Content-Type: image/jpeg\r\n")
                         self.wfile.write(f"Content-Length: {len(jpg)}\r\n\r\n".encode("utf-8"))
@@ -169,83 +170,130 @@ def start_preview_server(framebuf: FrameBuffer, host: str, port: int):
     return server
 
 
-# ---------------- Drawing ----------------
-def _bbox_to_xyxy(bbox) -> Tuple[int, int, int, int]:
-    x0 = int(bbox.origin_x)
-    y0 = int(bbox.origin_y)
-    x1 = int(bbox.origin_x + bbox.width)
-    y1 = int(bbox.origin_y + bbox.height)
-    return x0, y0, x1, y1
+# ---------------- Tracker helpers ----------------
+def create_tracker(name: str):
+    """
+    Returns an OpenCV tracker instance.
+    MOSSE is fastest on CPU; KCF is ok; CSRT is heaviest.
+    Handles OpenCV versions where trackers moved under cv2.legacy.
+    """
+    n = (name or "mosse").lower()
+
+    # Newer OpenCV commonly uses cv2.legacy
+    legacy = getattr(cv2, "legacy", None)
+
+    def _mk(mod, fname):
+        fn = getattr(mod, fname, None)
+        return fn() if fn else None
+
+    if n == "mosse":
+        tr = _mk(legacy, "TrackerMOSSE_create") if legacy else None
+        if tr is None:
+            tr = _mk(cv2, "TrackerMOSSE_create")
+        return tr
+
+    if n == "kcf":
+        tr = _mk(legacy, "TrackerKCF_create") if legacy else None
+        if tr is None:
+            tr = _mk(cv2, "TrackerKCF_create")
+        return tr
+
+    if n == "csrt":
+        tr = _mk(legacy, "TrackerCSRT_create") if legacy else None
+        if tr is None:
+            tr = _mk(cv2, "TrackerCSRT_create")
+        return tr
+
+    raise ValueError(f"Unknown tracker type: {name}")
 
 
-def draw_cat_boxes(frame_rgb: np.ndarray, detections, min_score: float) -> np.ndarray:
-    img = Image.fromarray(frame_rgb)
-    draw = ImageDraw.Draw(img)
-    W, H = img.size
+def clip_xywh(x, y, w, h, W, H):
+    x = max(0, min(int(x), W - 1))
+    y = max(0, min(int(y), H - 1))
+    w = max(1, min(int(w), W - x))
+    h = max(1, min(int(h), H - y))
+    return x, y, w, h
 
-    for det in detections:
+
+# ---------------- Detection helpers ----------------
+def best_cat_bbox_from_result(result, W: int, H: int, min_score: float) -> Optional[Tuple[int, int, int, int, float]]:
+    """
+    Returns (x, y, w, h, score) for best cat detection, or None.
+    """
+    best = None
+    best_score = -1.0
+
+    for det in result.detections:
         if not det.categories:
             continue
-
-        top = det.categories[0]
-        label = (top.category_name or "").lower()
-        score = float(top.score)
-
-        if score < min_score or label != "cat":
+        c = det.categories[0]
+        label = (c.category_name or "").lower()
+        score = float(c.score)
+        if label != "cat" or score < min_score:
             continue
 
-        x0, y0, x1, y1 = _bbox_to_xyxy(det.bounding_box)
-        x0 = max(0, min(x0, W - 1))
-        y0 = max(0, min(y0, H - 1))
-        x1 = max(0, min(x1, W))
-        y1 = max(0, min(y1, H))
+        bb = det.bounding_box  # origin_x, origin_y, width, height (pixels)
+        x = int(bb.origin_x)
+        y = int(bb.origin_y)
+        w = int(bb.width)
+        h = int(bb.height)
+        x, y, w, h = clip_xywh(x, y, w, h, W, H)
 
-        draw.rectangle([x0, y0, x1, y1], outline=(255, 255, 0), width=3)
-        txt = f"cat {score:.2f}"
-        box = draw.textbbox((0, 0), txt)
-        tw, th = (box[2] - box[0]), (box[3] - box[1])
-        pad = 3
-        ty0 = max(0, y0 - (th + 2 * pad))
-        draw.rectangle([x0, ty0, x0 + tw + 2 * pad, ty0 + th + 2 * pad], fill=(0, 0, 0))
-        draw.text((x0 + pad, ty0 + pad), txt, fill=(255, 255, 255))
+        if score > best_score:
+            best_score = score
+            best = (x, y, w, h, score)
 
-    return np.array(img)
+    return best
+
+
+def draw_overlay(bgr: np.ndarray, bbox_xywh: Optional[Tuple[int, int, int, int]], label: str):
+    if not bbox_xywh:
+        return
+    x, y, w, h = bbox_xywh
+    cv2.rectangle(bgr, (x, y), (x + w, y + h), (0, 255, 255), 2)  # yellow-ish
+    cv2.putText(
+        bgr,
+        label,
+        (x, max(20, y - 8)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
 
 
 # ---------------- Main ----------------
 def main():
     ap = argparse.ArgumentParser()
 
-    ap.add_argument("--model", default="models/ssd_mobilenet_v2.tflite",
-                    help="TFLite model path (recommend: ssd_mobilenet_v2.tflite)")
+    ap.add_argument("--model", default="models/ssd_mobilenet_v2.tflite")
     ap.add_argument("--threshold", type=float, default=0.45)
     ap.add_argument("--max-results", type=int, default=1)
 
-    # Camera params (lower these first for CPU relief)
+    # Camera params
     ap.add_argument("--width", type=int, default=426)
     ap.add_argument("--height", type=int, default=240)
     ap.add_argument("--cam-fps", type=int, default=12)
     ap.add_argument("--quality", type=int, default=70)
 
-    # Run detector every N frames
-    ap.add_argument("--detect-every-n", type=int, default=12,
-                    help="12fps + N=12 => ~1 detection/sec")
+    # Detector refresh
+    ap.add_argument("--detect-every-n", type=int, default=12, help="12fps + 12 => ~1 detect/sec")
 
-    # Preview server
+    # Tracker
+    ap.add_argument("--tracker", default="mosse", choices=["mosse", "kcf", "csrt"])
+    ap.add_argument("--track-fail-max", type=int, default=8, help="Drop tracker after N consecutive update failures")
+
+    # Preview server / encoding
     ap.add_argument("--preview-host", default="0.0.0.0")
     ap.add_argument("--preview-port", type=int, default=8091)
     ap.add_argument("--preview-quality", type=int, default=60)
-
-    # JPEG encode knobs
-    ap.add_argument("--jpeg-optimize", action="store_true",
-                    help="Enable PIL optimize=True (costs CPU; usually leave off)")
+    ap.add_argument("--preview-every-n", type=int, default=1, help="Only send an encoded preview every N frames")
 
     args = ap.parse_args()
 
-    # Create detector once
+    # MediaPipe detector
     base_options = python.BaseOptions(model_asset_path=args.model)
-
-    # category_allowlist is supported by MediaPipe Tasks Python API :contentReference[oaicite:1]{index=1}
     options = vision.ObjectDetectorOptions(
         base_options=base_options,
         running_mode=vision.RunningMode.IMAGE,
@@ -260,9 +308,11 @@ def main():
 
     print(f"[CAT] Model:   {args.model}")
     print(f"[CAT] Camera:  {args.width}x{args.height} @ {args.cam_fps}fps (mjpeg quality={args.quality})")
-    print(f"[CAT] Detect:  every {args.detect_every_n} frames (~{args.cam_fps/max(1,args.detect_every_n):.2f} Hz), threshold={args.threshold}")
+    print(f"[CAT] Detect:  every {args.detect_every_n} frames (~{args.cam_fps/max(1,args.detect_every_n):.2f} Hz) thr={args.threshold}")
+    print(f"[CAT] Track:   {args.tracker} (fail_max={args.track_fail_max})")
     print(f"[CAT] Preview: http://<PI_IP>:{args.preview_port}/")
 
+    # Start camera
     cmd = [
         "rpicam-vid",
         "-t", "0",
@@ -276,50 +326,96 @@ def main():
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
 
-    frame_i = 0
+    tracker = None
+    track_bbox: Optional[Tuple[int, int, int, int]] = None  # xywh
+    track_fail = 0
+    last_score = -1.0
     last_log = 0.0
+    frame_i = 0
 
     try:
         for raw_jpg in mjpeg_jpegs_from_proc(proc):
             frame_i += 1
 
-            # Always keep preview updating cheaply (raw JPEG passthrough)
-            should_detect = (args.detect_every_n <= 1) or (frame_i % args.detect_every_n == 0)
-            if not should_detect:
-                framebuf.update(raw_jpg)
+            bgr = decode_jpeg_to_bgr(raw_jpg)
+            if bgr is None:
                 continue
+            H, W = bgr.shape[:2]
 
-            # Decode only on detection frames
-            try:
-                frame_rgb = decode_jpeg_to_rgb(raw_jpg)
-            except Exception:
-                framebuf.update(raw_jpg)
-                continue
+            # 1) Tracker update every frame (cheap-ish)
+            if tracker is not None and track_bbox is not None:
+                ok, bb = tracker.update(bgr)
+                if ok:
+                    x, y, w, h = bb
+                    x, y, w, h = clip_xywh(x, y, w, h, W, H)
+                    track_bbox = (x, y, w, h)
+                    track_fail = 0
+                else:
+                    track_fail += 1
+                    if track_fail >= args.track_fail_max:
+                        tracker = None
+                        track_bbox = None
+                        track_fail = 0
+                        last_score = -1.0
 
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
-            result = detector.detect(mp_image)
+            # 2) Periodic detection to re-lock (or if no tracker)
+            should_detect = (args.detect_every_n <= 1) or (frame_i % args.detect_every_n == 0) or (tracker is None)
+            det_hit = False
 
-            annotated_rgb = draw_cat_boxes(frame_rgb, result.detections, min_score=args.threshold)
-            annotated_jpg = encode_jpeg(
-                annotated_rgb,
-                quality=args.preview_quality,
-                optimize=args.jpeg_optimize,
-            )
-            framebuf.update(annotated_jpg)
+            if should_detect:
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                result = detector.detect(mp_image)
 
-            # Rate-limited log
+                best = best_cat_bbox_from_result(result, W=W, H=H, min_score=args.threshold)
+                if best is not None:
+                    x, y, w, h, score = best
+                    last_score = score
+                    det_hit = True
+
+                    # (Re)initialize tracker on new detection
+                    tracker_new = create_tracker(args.tracker)
+                    if tracker_new is not None and tracker_new.init(bgr, (x, y, w, h)):
+                        tracker = tracker_new
+                        track_bbox = (x, y, w, h)
+                        track_fail = 0
+                    else:
+                        # If tracker can't init, still show detection bbox
+                        tracker = None
+                        track_bbox = (x, y, w, h)
+                else:
+                    # If detector sees no cat and tracker is gone, clear bbox
+                    if tracker is None:
+                        track_bbox = None
+                        last_score = -1.0
+
+            # 3) Draw overlay from tracker bbox if we have one
+            label = "cat"
+            if last_score >= 0:
+                label = f"cat {last_score:.2f}"
+            if det_hit:
+                label += " (det)"
+            elif tracker is not None:
+                label += " (trk)"
+
+            if track_bbox is not None:
+                draw_overlay(bgr, track_bbox, label)
+
+            # 4) Push preview (optionally decimated)
+            if args.preview_every_n <= 1 or (frame_i % args.preview_every_n == 0):
+                out_jpg = encode_bgr_to_jpeg(bgr, quality=args.preview_quality)
+                if out_jpg:
+                    framebuf.update(out_jpg)
+
+            # 5) Rate-limited log
             now = time.time()
             if now - last_log >= 1.0:
                 last_log = now
-                found = False
-                best = -1.0
-                for det in result.detections:
-                    if det.categories:
-                        c = det.categories[0]
-                        if (c.category_name or "").lower() == "cat":
-                            found = True
-                            best = max(best, float(c.score))
-                print(f"[CAT] {'detected' if found else 'no cat'}" + (f" score={best:.2f}" if found else ""))
+                if track_bbox is not None:
+                    src = "trk" if tracker is not None else "box"
+                    print(f"[CAT] {src} bbox={track_bbox} score={last_score:.2f}" if last_score >= 0 else f"[CAT] {src} bbox={track_bbox}")
+                else:
+                    print("[CAT] no cat")
 
     except KeyboardInterrupt:
         print("\nStopping...")
