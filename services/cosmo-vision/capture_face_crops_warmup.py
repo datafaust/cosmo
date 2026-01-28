@@ -12,9 +12,47 @@ from urllib.parse import urlparse
 import numpy as np
 from PIL import Image, ImageDraw
 import mediapipe as mp
-import requests  # <-- NEW
+import requests
+
+import os
+import json
+
+try:
+    import paho.mqtt.client as mqtt
+except Exception:
+    mqtt = None
 
 mp_face = mp.solutions.face_detection
+
+
+# ---------------- MQTT (minimal speech) ----------------
+def _mqtt_connect():
+    if mqtt is None:
+        return None
+    host = os.getenv("MQTT_HOST", "127.0.0.1")
+    port = int(os.getenv("MQTT_PORT", "1883"))
+    user = os.getenv("MQTT_USERNAME", "").strip()
+    pw = os.getenv("MQTT_PASSWORD", "")
+
+    try:
+        c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="capture-face-crops")
+        if user:
+            c.username_pw_set(user, pw)
+        c.connect(host, port, keepalive=20)
+        return c
+    except Exception:
+        return None
+
+
+def _mqtt_say(client, text: str):
+    if not client:
+        return
+    topic = os.getenv("MQTT_TOPIC_SPEECH_SAY", "cosmo/audio/speech_say")
+    payload = {"text": text, "ts": int(time.time())}
+    try:
+        client.publish(topic, json.dumps(payload), qos=0, retain=False)
+    except Exception:
+        pass
 
 
 def clamp(v, lo, hi):
@@ -97,7 +135,7 @@ def encode_jpeg_bytes(rgb: np.ndarray, quality: int = 75) -> bytes:
     return bio.getvalue()
 
 
-# ---------------- Identify helper (NEW) ----------------
+# ---------------- Identify helper ----------------
 def identify_crop(
     session: requests.Session,
     identify_url: str,
@@ -120,7 +158,6 @@ def identify_crop(
         if r.status_code != 200:
             return {"is_known": False, "name": "unknown", "score": 0.0, "error": f"HTTP {r.status_code}"}
         j = r.json()
-        # normalize minimally
         j.setdefault("is_known", False)
         j.setdefault("name", "unknown")
         j.setdefault("score", 0.0)
@@ -237,7 +274,6 @@ def draw_preview_overlay(
     img = Image.fromarray(frame_rgb)
     draw = ImageDraw.Draw(img)
 
-    # Draw all detections (green)
     for (x0, y0, x1, y1, score) in det_boxes:
         draw.rectangle([x0, y0, x1, y1], outline=(0, 255, 0), width=2)
         label = f"{score:.2f}"
@@ -245,12 +281,10 @@ def draw_preview_overlay(
         draw.rectangle([tx0, ty0, tx0 + 42, ty0 + 16], fill=(0, 0, 0))
         draw.text((tx0 + 3, ty0 + 1), label, fill=(255, 255, 255))
 
-    # Highlight the selected face (cyan)
     if best_box is not None:
         x0, y0, x1, y1 = best_box
         draw.rectangle([x0, y0, x1, y1], outline=(0, 255, 255), width=3)
 
-    # Status text
     x, y = 8, 8
     for line in status_lines:
         tw = max(220, 8 * len(line))
@@ -272,7 +306,7 @@ class CaptureResult:
     rejects: Dict[str, int]
     last_reason: str
     elapsed_s: float
-    ok: bool  # True if saved >= count_target (or count_target==0)
+    ok: bool
     preview_url: Optional[str] = None
 
 
@@ -308,14 +342,6 @@ def run_capture(
     save_known: bool = False,
     quiet: bool = False,
 ) -> CaptureResult:
-    """
-    Capture face crops into outdir/name/.
-
-    This is the import-friendly entrypoint.
-    - Does NOT read sys.argv
-    - Returns a structured CaptureResult
-    - Can still be used by main() for CLI support
-    """
     if not name or not name.strip():
         raise ValueError("name must be a non-empty string")
 
@@ -338,7 +364,6 @@ def run_capture(
     if not quiet:
         print(f"Output folder: {person_dir.resolve()}")
 
-    # Preview server
     framebuf = FrameBuffer()
     preview_server = None
     preview_url = None
@@ -352,14 +377,11 @@ def run_capture(
         print("Starting rpicam-vid...")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
 
-    #detector = mp_face.FaceDetection(model_selection=0, min_detection_confidence=min_score)
     detector = mp_face.FaceDetection(
         model_selection=model_selection,
         min_detection_confidence=min_score
     )
 
-
-    # Identify session (optional)
     session = requests.Session() if identify_url else None
 
     saved = 0
@@ -376,13 +398,21 @@ def run_capture(
     last_det_boxes: List[Tuple[int, int, int, int, float]] = []
     last_best_box: Optional[Tuple[int, int, int, int]] = None
 
+    # MQTT speech state
+    say_client = _mqtt_connect()
+    said_start = False
+    said_done = False
+    bad_streak = 0
+    last_move_say_t = 0.0
+    MOVE_COOLDOWN_S = 5.0
+    MOVE_STREAK_FRAMES = 20
+
     try:
         for frame_rgb, raw_jpg in mjpeg_frames(proc):
             now = time.time()
             elapsed = now - start_t
             frame_i += 1
 
-            # --- Detection schedule ---
             ran_detection = (detect_every_n <= 1) or (frame_i % detect_every_n == 0)
             results = None
             if ran_detection:
@@ -407,7 +437,7 @@ def run_capture(
 
                 last_det_boxes = det_boxes
 
-            # --- Preview update ---
+            # Preview update
             if preview and (frame_i % max(1, preview_every_n) == 0):
                 if preview_overlay:
                     if elapsed < warmup:
@@ -432,10 +462,15 @@ def run_capture(
 
                 framebuf.update(preview_jpg)
 
-            # --- Warmup ---
+            # Warmup
             if elapsed < warmup:
                 last_reason = "warming up"
                 continue
+
+            # Speak start once right after warmup ends
+            if not said_start:
+                _mqtt_say(say_client, "Okay. Hold still. Capturing photos now.")
+                said_start = True
 
             if saved >= count:
                 break
@@ -450,10 +485,21 @@ def run_capture(
                 continue
 
             h, w, _ = frame_rgb.shape
+
+            # If we have detections, we’re not in a “nothing works” streak anymore
+            if results.detections:
+                bad_streak = 0
+
             if not results.detections:
                 rejects["no_face"] += 1
                 last_reason = "no face"
                 last_best_box = None
+
+                bad_streak += 1
+                if bad_streak >= MOVE_STREAK_FRAMES and (now - last_move_say_t) >= MOVE_COOLDOWN_S:
+                    _mqtt_say(say_client, "Please move closer.")
+                    last_move_say_t = now
+
                 continue
 
             # Build candidates meeting score/size gates (sort by area desc)
@@ -482,18 +528,22 @@ def run_capture(
                 rejects["small_or_low"] += 1
                 last_reason = "face too small/low-score"
                 last_best_box = None
+
+                bad_streak += 1
+                if bad_streak >= MOVE_STREAK_FRAMES and (now - last_move_say_t) >= MOVE_COOLDOWN_S:
+                    _mqtt_say(say_client, "Please move closer.")
+                    last_move_say_t = now
+
                 continue
 
             candidates.sort(key=lambda t: t[0], reverse=True)
 
             saved_this_frame = False
 
-            # Try candidates from biggest → smallest; save first UNKNOWN (or any if save-known)
             for _, det, (x0, y0, x1, y1) in candidates:
                 crop = frame_rgb[y0:y1, x0:x1]
                 last_best_box = (x0, y0, x1, y1)
 
-                # Quality gates
                 gray = rgb_to_gray_u8(crop)
                 mean_brightness = float(gray.mean())
                 sharpness = laplacian_variance(gray)
@@ -511,7 +561,6 @@ def run_capture(
                     last_reason = f"reject blurry (sharp={sharpness:.1f})"
                     continue
 
-                # NEW: Identify to skip known faces
                 if session is not None and identify_url:
                     ident = identify_crop(
                         session=session,
@@ -524,15 +573,12 @@ def run_capture(
                     )
                     if "error" in ident:
                         rejects["identify_fail"] += 1
-                        # treat as unknown on network error so you can still collect data
                         last_reason = f"identify fail -> treating unknown ({ident['error']})"
                     else:
                         if ident.get("is_known", False) and not save_known:
                             rejects["known"] += 1
                             last_reason = f"skip known: {ident.get('name','?')} (score={ident.get('score',0):.2f})"
-                            # Try the next face in the frame (this is the key feature)
                             continue
-                        # else unknown or allowed
                         if ident.get("is_known", False):
                             last_reason = f"KNOWN allowed: {ident.get('name','?')} ({ident.get('score',0):.2f})"
                         else:
@@ -544,6 +590,7 @@ def run_capture(
                 saved += 1
                 last_save_t = now
                 saved_this_frame = True
+                bad_streak = 0  # success resets the streak
 
                 if not quiet:
                     print(
@@ -554,16 +601,30 @@ def run_capture(
                     )
                 break
 
+            if saved >= count and not said_done:
+                _mqtt_say(say_client, "Capture complete.")
+                said_done = True
+                break
+
             if not saved_this_frame:
-                # all viable faces were known or rejected
                 if session is not None and identify_url and rejects["known"] > 0:
                     last_reason = "no unknown face this frame"
-                # otherwise last_reason already set by gate failures
 
     except KeyboardInterrupt:
         if not quiet:
             print("\nStopped by user.")
     finally:
+        # Ensure "done" only if successful
+        if say_client and not said_done and saved >= count:
+            _mqtt_say(say_client, "Capture complete.")
+            said_done = True
+
+        if say_client:
+            try:
+                say_client.disconnect()
+            except Exception:
+                pass
+
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -602,29 +663,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--count", type=int, default=50, help="How many crops to save")
     ap.add_argument("--warmup", type=int, default=10, help="Seconds to wait before saving")
 
-    # Capture and save throttles
     ap.add_argument("--save_fps", type=float, default=2.0, help="Max crops/sec to save")
     ap.add_argument("--detect_every_n", type=int, default=1, help="Run detector every N frames (1 = every frame)")
 
-    # Camera settings
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--cam_fps", type=int, default=15)
     ap.add_argument("--quality", type=int, default=80)
 
-    # Face selection / crop parameters
     ap.add_argument("--min_score", type=float, default=0.70, help="Require detection score >= this")
     ap.add_argument("--model_selection", type=int, default=0, choices=[0, 1],
-                help="MediaPipe model: 0=short-range, 1=long-range")
+                    help="MediaPipe model: 0=short-range, 1=long-range")
     ap.add_argument("--min_face_px", type=int, default=140, help="Require face bbox width/height >= this")
     ap.add_argument("--pad_ratio", type=float, default=0.25, help="Pad around bbox")
 
-    # Quality gates
     ap.add_argument("--min_brightness", type=float, default=45.0)
     ap.add_argument("--max_brightness", type=float, default=220.0)
     ap.add_argument("--min_sharpness", type=float, default=60.0)
 
-    # Preview
     ap.add_argument("--preview", action="store_true")
     ap.add_argument("--preview-host", default="0.0.0.0")
     ap.add_argument("--preview-port", type=int, default=8081)
@@ -632,17 +688,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--preview-every-n", type=int, default=1)
     ap.add_argument("--preview-quality", type=int, default=70)
 
-    # NEW: identify to skip known faces
     ap.add_argument("--identify-url", default="", help="e.g. http://<WIN_IP>:8008/identify (optional)")
-    ap.add_argument("--identify-threshold", type=float, default=0.45,
-                    help="Threshold passed to /identify when deciding KNOWN vs UNKNOWN")
+    ap.add_argument("--identify-threshold", type=float, default=0.45)
     ap.add_argument("--identify-timeout", type=float, default=2.0)
     ap.add_argument("--identify-jpeg-quality", type=int, default=85)
     ap.add_argument("--save-known", action="store_true",
                     help="If set, allow saving even if /identify says KNOWN (default: skip KNOWN)")
 
-    # Optional: reduce stdout spam when importing/embedding
-    ap.add_argument("--quiet", action="store_true", help="Less stdout logging (useful when called from another script)")
+    ap.add_argument("--quiet", action="store_true", help="Less stdout logging")
     return ap
 
 
