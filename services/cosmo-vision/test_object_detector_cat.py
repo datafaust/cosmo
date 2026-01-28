@@ -235,7 +235,7 @@ def draw_detections(
 def main():
     ap = argparse.ArgumentParser()
 
-    ap.add_argument("--model", default="models/efficientdet_lite0_int8.tflite")
+    ap.add_argument("--model", default="models/ssd_mobilenet_v2.tflite")
     ap.add_argument("--threshold", type=float, default=0.4)
     ap.add_argument("--max-results", type=int, default=5)
 
