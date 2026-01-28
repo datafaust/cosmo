@@ -167,7 +167,9 @@ else
 fi
 
 if [[ "${START_AUDIO}" == "1" ]]; then
-  start_service "cosmo-audio" "services/cosmo-audio" "wake_vad_loop.py"
+  #start_service "cosmo-audio" "services/cosmo-audio" "wake_vad_loop.py"
+  start_service "cosmo-audio" "services/cosmo-audio" "wake_vad_loop.py" --converse-mode stream
+
 else
   echo "[dev] cosmo-audio disabled (START_AUDIO=0)"
 fi

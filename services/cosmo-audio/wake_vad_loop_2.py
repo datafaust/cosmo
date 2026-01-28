@@ -9,6 +9,9 @@ Fixes in this version:
   * In wake/VAD stream mode: prints a clear message and falls back to full mode.
 - Fixes a subtle bug where cooldown was effectively doubled after streaming.
 - Adds best-effort parsing of {"detail": "..."} error bodies for nicer logs.
+
+
+!ARCHIVE!!!
 """
 
 import argparse
