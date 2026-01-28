@@ -1,33 +1,27 @@
 #!/usr/bin/env python3
 """
-Live cat-detection preview stream for Cosmo (Pi-side)
+Standalone cat object-detection preview (Pi 4)
 
-- Pulls frames from an existing MJPEG source (your rpicam-vid preview server's /stream.mjpg)
+- Captures camera via rpicam-vid (MJPEG to stdout)
 - Runs MediaPipe ObjectDetector (EfficientDet-Lite0 int8)
-- Draws boxes + labels (highlights cat)
-- Serves a new preview stream:
-    http://<PI_IP>:8091/         (simple HTML page)
+- Draws boxes/labels (cat highlighted)
+- Serves MJPEG preview:
+    http://<PI_IP>:8091/         (HTML)
     http://<PI_IP>:8091/stream.mjpg
     http://<PI_IP>:8091/snapshot.jpg
-
-Usage examples:
-  python tools/cat_detector_stream.py
-  python tools/cat_detector_stream.py --source http://127.0.0.1:8080/stream.mjpg
-  python tools/cat_detector_stream.py --port 8091 --detect-every-n 10 --threshold 0.4
-
-Notes:
-- Keep the source preview running (your existing mp_face_detect_identify_rpicamvid.py with --preview).
 """
 
 import argparse
 import io
+import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
+from typing import Optional, List, Tuple
 
 import numpy as np
-import requests
 from PIL import Image, ImageDraw
 
 import mediapipe as mp
@@ -35,50 +29,58 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 
-MODEL_DEFAULT = "models/efficientdet_lite0_int8.tflite"
-SOURCE_DEFAULT = "http://127.0.0.1:8080/stream.mjpg"  # existing preview stream
-
-
-# ---------- MJPEG reader ----------
+# ---------------- MJPEG parsing + decode ----------------
 SOI = b"\xff\xd8"
 EOI = b"\xff\xd9"
 
 
-def mjpeg_frames_from_http(url: str, *, timeout=(3.0, 15.0), chunk_size=8192, max_buf_bytes=2_000_000):
+def mjpeg_frames_from_proc(proc, chunk_size=8192, max_buf_bytes=2_000_000):
     """
-    Generator yielding raw JPG bytes from an HTTP MJPEG stream.
+    Generator yielding (frame_rgb, raw_jpg_bytes) from MJPEG byte stream on proc.stdout.
     """
-    with requests.get(url, stream=True, timeout=timeout) as r:
-        r.raise_for_status()
-        buf = bytearray()
-        for chunk in r.iter_content(chunk_size=chunk_size):
-            if not chunk:
+    buf = bytearray()
+    while True:
+        chunk = proc.stdout.read(chunk_size)
+        if not chunk:
+            return
+        buf.extend(chunk)
+
+        if len(buf) > max_buf_bytes:
+            del buf[:-1024]
+
+        while True:
+            start = buf.find(SOI)
+            if start < 0:
+                break
+            end = buf.find(EOI, start + 2)
+            if end < 0:
+                if start > 0:
+                    del buf[:start]
+                break
+
+            jpg = bytes(buf[start:end + 2])
+            del buf[:end + 2]
+
+            try:
+                img = Image.open(io.BytesIO(jpg)).convert("RGB")
+                yield np.array(img), jpg
+            except Exception:
                 continue
-            buf.extend(chunk)
-            if len(buf) > max_buf_bytes:
-                del buf[:-1024]
-
-            while True:
-                start = buf.find(SOI)
-                if start < 0:
-                    break
-                end = buf.find(EOI, start + 2)
-                if end < 0:
-                    if start > 0:
-                        del buf[:start]
-                    break
-
-                jpg = bytes(buf[start:end + 2])
-                del buf[:end + 2]
-                yield jpg
 
 
-# ---------- Frame buffer for output preview ----------
+def encode_jpeg(rgb: np.ndarray, quality: int = 75) -> bytes:
+    im = Image.fromarray(rgb)
+    bio = io.BytesIO()
+    im.save(bio, format="JPEG", quality=quality, optimize=True)
+    return bio.getvalue()
+
+
+# ---------------- Preview server ----------------
 class FrameBuffer:
     def __init__(self):
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
-        self.jpg = None
+        self.jpg: Optional[bytes] = None
         self.seq = 0
 
     def update(self, jpg_bytes: bytes):
@@ -103,9 +105,9 @@ def make_preview_handler(framebuf: FrameBuffer):
                 html = ("""
 <!doctype html>
 <html>
-  <head><meta charset="utf-8"><title>Cosmo Cat Detector Preview</title></head>
+  <head><meta charset="utf-8"><title>Cosmo Cat Object Detector</title></head>
   <body style="margin:0;background:#111;color:#ddd;font-family:sans-serif">
-    <div style="padding:10px">Cosmo Cat Detector Preview (annotated)</div>
+    <div style="padding:10px">Cosmo Cat Object Detector (annotated)</div>
     <img src="/stream.mjpg" style="max-width:100vw;max-height:90vh;display:block;margin:auto"/>
     <div style="padding:10px;font-size:12px;opacity:0.7">
       <a href="/stream.mjpg" style="color:#8cf">/stream.mjpg</a> |
@@ -147,6 +149,7 @@ def make_preview_handler(framebuf: FrameBuffer):
                         if not jpg:
                             continue
                         last_seq = seq
+
                         self.wfile.write(b"--frame\r\n")
                         self.wfile.write(b"Content-Type: image/jpeg\r\n")
                         self.wfile.write(f"Content-Length: {len(jpg)}\r\n\r\n".encode("utf-8"))
@@ -170,9 +173,9 @@ def start_preview_server(framebuf: FrameBuffer, host: str, port: int):
     return server
 
 
-# ---------- Drawing ----------
-def _bbox_to_xyxy(bbox):
-    # mediapipe bbox: origin_x, origin_y, width, height (absolute in pixels)
+# ---------------- Drawing helpers ----------------
+def _bbox_to_xyxy(bbox) -> Tuple[int, int, int, int]:
+    # mediapipe bbox: origin_x, origin_y, width, height (absolute pixels)
     x0 = int(bbox.origin_x)
     y0 = int(bbox.origin_y)
     x1 = int(bbox.origin_x + bbox.width)
@@ -180,38 +183,43 @@ def _bbox_to_xyxy(bbox):
     return x0, y0, x1, y1
 
 
-def draw_detections(frame_rgb: np.ndarray, detections, *, min_score: float, highlight_label: str = "cat") -> np.ndarray:
+def draw_detections(
+    frame_rgb: np.ndarray,
+    detections,
+    *,
+    min_score: float,
+    highlight_label: str = "cat",
+) -> np.ndarray:
     img = Image.fromarray(frame_rgb)
     draw = ImageDraw.Draw(img)
+    W, H = img.size
 
-    # Draw all detections, highlight cats
     for det in detections:
         if not det.categories:
             continue
-        cat0 = det.categories[0]
-        label = cat0.category_name or "obj"
-        score = float(cat0.score)
+
+        # categories are sorted by score desc
+        top = det.categories[0]
+        label = (top.category_name or "obj")
+        score = float(top.score)
 
         if score < min_score:
             continue
 
         x0, y0, x1, y1 = _bbox_to_xyxy(det.bounding_box)
-        # Keep in bounds (defensive)
-        w, h = img.size
-        x0 = max(0, min(x0, w - 1))
-        y0 = max(0, min(y0, h - 1))
-        x1 = max(0, min(x1, w))
-        y1 = max(0, min(y1, h))
+        x0 = max(0, min(x0, W - 1))
+        y0 = max(0, min(y0, H - 1))
+        x1 = max(0, min(x1, W))
+        y1 = max(0, min(y1, H))
 
         is_cat = (label.lower() == highlight_label.lower())
-        outline = (255, 255, 0) if is_cat else (0, 255, 0)  # yellow for cat, green for others
+        outline = (255, 255, 0) if is_cat else (0, 255, 0)  # yellow for cat, green otherwise
 
         draw.rectangle([x0, y0, x1, y1], outline=outline, width=3)
 
         txt = f"{label} {score:.2f}"
         box = draw.textbbox((0, 0), txt)
-        tw = box[2] - box[0]
-        th = box[3] - box[1]
+        tw, th = (box[2] - box[0]), (box[3] - box[1])
         pad = 3
         tx0 = x0
         ty0 = max(0, y0 - (th + 2 * pad))
@@ -223,26 +231,32 @@ def draw_detections(frame_rgb: np.ndarray, detections, *, min_score: float, high
     return np.array(img)
 
 
-def encode_jpeg(rgb: np.ndarray, quality: int = 75) -> bytes:
-    im = Image.fromarray(rgb)
-    bio = io.BytesIO()
-    im.save(bio, format="JPEG", quality=quality, optimize=True)
-    return bio.getvalue()
-
-
-# ---------- Main loop ----------
+# ---------------- Main ----------------
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default=MODEL_DEFAULT)
-    ap.add_argument("--source", default=SOURCE_DEFAULT, help="Input MJPEG URL (e.g., http://127.0.0.1:8080/stream.mjpg)")
+
+    ap.add_argument("--model", default="models/efficientdet_lite0_int8.tflite")
     ap.add_argument("--threshold", type=float, default=0.4)
     ap.add_argument("--max-results", type=int, default=5)
-    ap.add_argument("--detect-every-n", type=int, default=10, help="Run detector every N frames (15fps -> N=10 ~ 1.5 Hz)")
-    ap.add_argument("--jpeg-quality", type=int, default=75)
 
-    # output preview server
-    ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=8091)
+    # Camera params
+    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=480)
+    ap.add_argument("--cam-fps", type=int, default=15)
+    ap.add_argument("--quality", type=int, default=80)
+
+    # CPU control: run detector every N frames
+    ap.add_argument(
+        "--detect-every-n",
+        type=int,
+        default=10,
+        help="Run detector every N frames (15fps -> N=10 ~ 1.5 Hz)",
+    )
+
+    # Output preview server
+    ap.add_argument("--preview-host", default="0.0.0.0")
+    ap.add_argument("--preview-port", type=int, default=8091)
+    ap.add_argument("--preview-quality", type=int, default=75)
 
     args = ap.parse_args()
 
@@ -257,59 +271,65 @@ def main():
     detector = vision.ObjectDetector.create_from_options(options)
 
     framebuf = FrameBuffer()
-    server = start_preview_server(framebuf, args.host, args.port)
+    server = start_preview_server(framebuf, args.preview_host, args.preview_port)
 
-    print(f"[CAT] Source: {args.source}")
-    print(f"[CAT] Model:  {args.model}")
-    print(f"[CAT] Preview: http://<PI_IP>:{args.port}/  (or /stream.mjpg, /snapshot.jpg)")
-    print(f"[CAT] detect_every_n={args.detect_every_n} threshold={args.threshold}")
+    print(f"[CAT] Model:   {args.model}")
+    print(f"[CAT] Camera:  {args.width}x{args.height} @ {args.cam_fps}fps (mjpeg quality={args.quality})")
+    print(f"[CAT] Detect:  every {args.detect_every_n} frames (~{args.cam_fps/max(1,args.detect_every_n):.2f} Hz), threshold={args.threshold}")
+    print(f"[CAT] Preview: http://<PI_IP>:{args.preview_port}/  (or /stream.mjpg, /snapshot.jpg)")
+
+    # Start camera
+    cmd = [
+        "rpicam-vid",
+        "-t", "0",
+        "--codec", "mjpeg",
+        "--width", str(args.width),
+        "--height", str(args.height),
+        "--framerate", str(args.cam_fps),
+        "--quality", str(args.quality),
+        "--nopreview",
+        "-o", "-",
+    ]
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
 
     frame_i = 0
-    last_annotated = None
-    last_emit = 0.0
+    last_annotated: Optional[bytes] = None
+    last_log = 0.0
 
     try:
-        for jpg in mjpeg_frames_from_http(args.source):
+        for frame_rgb, raw_jpg in mjpeg_frames_from_proc(proc):
             frame_i += 1
-
-            # Decode JPEG -> RGB
-            try:
-                img = Image.open(io.BytesIO(jpg)).convert("RGB")
-            except Exception:
-                continue
-
-            frame_rgb = np.array(img)
 
             # Run detector only every N frames to keep CPU down
             if args.detect_every_n > 1 and (frame_i % args.detect_every_n) != 0:
-                if last_annotated is not None:
-                    framebuf.update(last_annotated)
-                else:
-                    # if we haven't produced an annotated frame yet, just passthrough
-                    framebuf.update(jpg)
+                framebuf.update(last_annotated if last_annotated is not None else raw_jpg)
                 continue
 
-            # Detect
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
             result = detector.detect(mp_image)
 
-            # Annotate + emit
-            annotated_rgb = draw_detections(frame_rgb, result.detections, min_score=args.threshold, highlight_label="cat")
-            annotated_jpg = encode_jpeg(annotated_rgb, quality=args.jpeg_quality)
+            annotated_rgb = draw_detections(
+                frame_rgb,
+                result.detections,
+                min_score=args.threshold,
+                highlight_label="cat",
+            )
+            annotated_jpg = encode_jpeg(annotated_rgb, quality=args.preview_quality)
             last_annotated = annotated_jpg
             framebuf.update(annotated_jpg)
 
-            # Optional: print cat hits (rate-limited)
+            # Rate-limited console status
             now = time.time()
-            if (now - last_emit) > 1.0:
-                last_emit = now
-                cats = []
+            if now - last_log >= 1.0:
+                last_log = now
+                best_cat = -1.0
                 for det in result.detections:
                     for c in det.categories:
                         if (c.category_name or "").lower() == "cat":
-                            cats.append(float(c.score))
-                if cats:
-                    print(f"[CAT] detected score={max(cats):.2f}")
+                            best_cat = max(best_cat, float(c.score))
+                if best_cat >= 0:
+                    print(f"[CAT] detected score={best_cat:.2f}")
                 else:
                     print("[CAT] no cat")
 
@@ -317,6 +337,13 @@ def main():
         print("\nStopping...")
 
     finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+
         try:
             server.shutdown()
         except Exception:
