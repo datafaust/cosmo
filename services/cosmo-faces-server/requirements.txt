@@ -19,3 +19,5 @@ onnxruntime>=1.16,<2
 pydantic>=2,<3
 python-dotenv>=1,<2
 insightface
+
+mediapipe>=0.10.18,<1
