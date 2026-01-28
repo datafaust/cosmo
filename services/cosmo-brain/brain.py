@@ -62,6 +62,7 @@ DEFAULT_TOPIC_BRAIN_STATE = "cosmo/brain/state"
 DEFAULT_TOPIC_BRAIN_EVENT = "cosmo/brain/event"
 DEFAULT_TOPIC_BRAIN_DECISION = "cosmo/brain/decision"
 DEFAULT_TOPIC_BRAIN_HANDLED = "cosmo/brain/handled"
+DEFAULT_TOPIC_VISION_ENROLL_REQUEST = "cosmo/vision/enroll_request"
 
 
 # ----------------------------
@@ -92,7 +93,13 @@ def getenv_int(name: str, default: int) -> int:
         return int(v.strip())
     except Exception:
         return default
-
+    
+def _norm_person_id(name: str) -> str:
+    # "Juan Perez" -> "juan_perez"
+    pid = _norm_subject(name)
+    pid = re.sub(r"\s+", "_", pid)
+    pid = re.sub(r"[^a-z0-9_\-']", "", pid)
+    return pid
 
 def _safe_preview(b: bytes, max_len: int = 200) -> str:
     try:
@@ -162,6 +169,32 @@ def publish_handled(client: mqtt.Client, topic: str, *, request_id: str, handled
         {"request_id": request_id, "handled": bool(handled), "handler": handler, "ts": int(ts)},
         retain=False,
     )
+
+def publish_enroll_request(
+    client: mqtt.Client,
+    topic: str,
+    *,
+    person_id: str,
+    display_name: str,
+    ts: int,
+    request_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+    corr_id: Optional[str] = None,
+) -> None:
+    payload: Dict[str, Any] = {
+        "ts": int(ts),
+        "person_id": person_id,
+        "display_name": display_name,
+    }
+    if request_id:
+        payload["request_id"] = request_id
+    if session_id:
+        payload["session_id"] = session_id
+    if corr_id:
+        payload["corr_id"] = corr_id
+
+    publish_json(client, topic, payload, retain=False)
+
 
 
 # ----------------------------
@@ -326,6 +359,14 @@ _RE_FORGET_PREFIX = re.compile(
     re.I,
 )
 
+_RE_ENROLL = re.compile(r"^\s*([a-zA-Z][a-zA-Z\s'-]{0,63})\s*$")
+_RE_ENROLL_PREFIX = re.compile(
+    rf"^\s*enroll\s+person(?:{_CMD_SEP})\s*(.+?)\s*$",
+    re.I,
+)
+
+
+
 
 def _try_parse_fact_intent(text: str, *, require_prefix: bool, allow_bare: bool) -> Optional[Dict[str, Any]]:
     t = (text or "").strip()
@@ -372,6 +413,23 @@ def _try_parse_fact_intent(text: str, *, require_prefix: bool, allow_bare: bool)
         return {"type": "remember", "subject": m.group(1), "predicate": m.group(2), "object": m.group(3)}
 
     return None
+
+
+def _try_parse_enroll_intent(text: str) -> Optional[Dict[str, Any]]:
+    t = (text or "").strip()
+
+    m = _RE_ENROLL_PREFIX.match(t)
+    if not m:
+        return None
+
+    rest = m.group(1)          # name candidate after "enroll person"
+    m2 = _RE_ENROLL.match(rest)
+    if not m2:
+        return {"type": "help_enroll"}
+
+    return {"type": "enroll", "name": (m2.group(1) or "").strip()}
+
+
 
 
 def handle_transcript_message(
@@ -443,25 +501,91 @@ def handle_transcript_message(
         )
         publish_json(client, cfg["TOPIC_BRAIN_EVENT"], ev, retain=False)
 
-    intent = _try_parse_fact_intent(
+    # ------------------------------------------------------------
+    # 1) Try ENROLL skill first (do NOT ack false yet)
+    # ------------------------------------------------------------
+    enroll_intent = _try_parse_enroll_intent(text)
+    if enroll_intent:
+        etype = enroll_intent.get("type", "unknown")
+
+        # From here on, brain is handling this transcript
+        ack_handled(True, f"enroll_{etype}")
+
+        if etype == "help_enroll":
+            publish_say(
+                client,
+                cfg["TOPIC_SPEECH_SAY"],
+                "Say: enroll person Juan.",
+            )
+            return
+
+        if etype == "enroll":
+            name = (enroll_intent.get("name") or "").strip()
+            if not name:
+                # Defensive: if parser ever yields empty name, guide instead
+                publish_say(client, cfg["TOPIC_SPEECH_SAY"], "Say: enroll person Juan.")
+                return
+
+            person_id = _norm_person_id(name)
+            display_name = name.strip()
+
+            publish_enroll_request(
+                client,
+                cfg["TOPIC_VISION_ENROLL_REQUEST"],
+                person_id=person_id,
+                display_name=display_name,
+                ts=ts,
+                request_id=request_id or None,
+                session_id=session_id or None,
+                corr_id=corr_id,
+            )
+
+            publish_say(client, cfg["TOPIC_SPEECH_SAY"], f"Okay. Starting enrollment for {display_name}.")
+            log_task(
+                db,
+                "vision_enroll_request",
+                ts=ts,
+                person_id=person_id,
+                meta_json=json.dumps(
+                    {
+                        "source": "audio_transcript",
+                        "display_name": display_name,
+                        "request_id": request_id,
+                        "session_id": session_id,
+                        "corr_id": corr_id,
+                    }
+                ),
+            )
+            return
+
+
+
+        # Unknown enroll intent type: fail closed (still handled)
+        publish_say(client, cfg["TOPIC_SPEECH_SAY"], "Sorry. I did not understand that enrollment request.")
+        return
+
+    # ------------------------------------------------------------
+    # 2) Try FACTS skill next
+    # ------------------------------------------------------------
+    fact_intent = _try_parse_fact_intent(
         text,
         require_prefix=cfg["FACT_REQUIRE_PREFIX"],
         allow_bare=cfg["FACT_ALLOW_BARE_STATEMENTS"],
     )
 
-    if not intent:
-        # Tell audio: not handled -> ok to fall back to LLM
+    if not fact_intent:
+        # Only now we know nothing handled it -> allow LLM fallback
         ack_handled(False, "none")
         return
 
-    itype = intent["type"]
+    ftype = fact_intent["type"]
 
-    # From here on, brain is handling this transcript (and will speak),
+    # Brain is handling this transcript (and will speak),
     # so ACK handled=True to suppress wake_vad_loop LLM fallback.
-    ack_handled(True, f"facts_{itype}")
+    ack_handled(True, f"facts_{ftype}")
 
     # quick guidance
-    if itype in ("help_record", "help_forget"):
+    if ftype in ("help_record", "help_forget"):
         publish_say(
             client,
             cfg["TOPIC_SPEECH_SAY"],
@@ -470,33 +594,33 @@ def handle_transcript_message(
         return
 
     try:
-        if itype == "remember":
-            subject_id = _norm_subject(intent["subject"])
-            predicate = (intent["predicate"] or "").strip().lower()
-            obj = _clean_thing(intent["object"]).lower()
+        if ftype == "remember":
+            subject_id = _norm_subject(fact_intent["subject"])
+            predicate = (fact_intent["predicate"] or "").strip().lower()
+            obj = _clean_thing(fact_intent["object"]).lower()
 
             facts.remember(subject_id=subject_id, predicate=predicate, object_value=obj, tags=["explicit"])
             speak_name = _display_name(subject_id, cfg)
 
             publish_say(client, cfg["TOPIC_SPEECH_SAY"], f"Got it. I will remember that {speak_name} {predicate} {obj}.")
-            log_task(db, "fact_remember", ts=ts, person_id=subject_id, meta_json=json.dumps(intent))
+            log_task(db, "fact_remember", ts=ts, person_id=subject_id, meta_json=json.dumps(fact_intent))
             return
 
-        if itype == "forget":
-            subject_id = _norm_subject(intent["subject"])
-            predicate = (intent["predicate"] or "").strip().lower()
-            obj = _clean_thing(intent["object"]).lower()
+        if ftype == "forget":
+            subject_id = _norm_subject(fact_intent["subject"])
+            predicate = (fact_intent["predicate"] or "").strip().lower()
+            obj = _clean_thing(fact_intent["object"]).lower()
 
             facts.retract(subject_id=subject_id, predicate=predicate, object_value=obj)
             speak_name = _display_name(subject_id, cfg)
 
             publish_say(client, cfg["TOPIC_SPEECH_SAY"], f"Okay. I will forget that {speak_name} {predicate} {obj}.")
-            log_task(db, "fact_forget", ts=ts, person_id=subject_id, meta_json=json.dumps(intent))
+            log_task(db, "fact_forget", ts=ts, person_id=subject_id, meta_json=json.dumps(fact_intent))
             return
 
-        if itype == "query_who":
-            predicate = (intent["predicate"] or "").strip().lower()
-            obj = _clean_thing(intent["object"]).lower()
+        if ftype == "query_who":
+            predicate = (fact_intent["predicate"] or "").strip().lower()
+            obj = _clean_thing(fact_intent["object"]).lower()
 
             subjects = facts.find_subjects(predicate=predicate, object_value=obj, limit=10)
             if not subjects:
@@ -511,9 +635,9 @@ def handle_transcript_message(
             publish_say(client, cfg["TOPIC_SPEECH_SAY"], answer)
             return
 
-        if itype == "query_what":
-            subject_id = _norm_subject(intent["subject"])
-            predicate = (intent["predicate"] or "").strip().lower()
+        if ftype == "query_what":
+            subject_id = _norm_subject(fact_intent["subject"])
+            predicate = (fact_intent["predicate"] or "").strip().lower()
 
             items = facts.find_objects(subject_id=subject_id, predicate=predicate, limit=10)
             speak_name = _display_name(subject_id, cfg)
@@ -532,15 +656,16 @@ def handle_transcript_message(
                 )
             return
 
-        # Shouldn't happen; if it does, allow LLM fallback next time by signaling false.
-        print(f"[brain] WARN unknown fact intent type: {itype!r}")
-        ack_handled(False, "unknown_intent")
+        print(f"[brain] WARN unknown fact intent type: {ftype!r}")
+        # (Optional) you could ack_handled(False, "unknown_intent") here, but you already claimed it.
+        publish_say(client, cfg["TOPIC_SPEECH_SAY"], "Sorry. I could not do that.")
         return
 
     except Exception as e:
         print(f"[brain] fact intent error: {e}")
         publish_say(client, cfg["TOPIC_SPEECH_SAY"], "Sorry. I could not do that.")
         # We already acked handled=True for this request_id; keep it that way.
+        return
 
 
 # ----------------------------
@@ -803,6 +928,7 @@ def main():
         "TOPIC_BRAIN_EVENT": os.getenv("MQTT_TOPIC_BRAIN_EVENT", DEFAULT_TOPIC_BRAIN_EVENT),
         "TOPIC_BRAIN_DECISION": os.getenv("MQTT_TOPIC_BRAIN_DECISION", DEFAULT_TOPIC_BRAIN_DECISION),
         "TOPIC_BRAIN_HANDLED": os.getenv("MQTT_TOPIC_BRAIN_HANDLED", DEFAULT_TOPIC_BRAIN_HANDLED),
+        "TOPIC_VISION_ENROLL_REQUEST" : os.getenv("MQTT_TOPIC_VISION_ENROLL_REQUEST", DEFAULT_TOPIC_VISION_ENROLL_REQUEST),
         # Fact controls
         "FACT_REQUIRE_PREFIX": getenv_bool("FACT_REQUIRE_PREFIX", True),
         "FACT_ALLOW_BARE_STATEMENTS": getenv_bool("FACT_ALLOW_BARE_STATEMENTS", False),
@@ -836,6 +962,8 @@ def main():
     print(f"[brain] handled_topic={cfg['TOPIC_BRAIN_HANDLED']} transcript_topic={cfg['TOPIC_TRANSCRIPT']}")
     print(f"[brain] greet_mode={cfg['GREET_PUBLISH_MODE']} greet_topic={cfg['TOPIC_AUDIO_GREET']}")
     print(f"[brain] connecting MQTT {cfg['MQTT_HOST']}:{cfg['MQTT_PORT']}")
+    print(f"[brain] enroll_topic={cfg['TOPIC_VISION_ENROLL_REQUEST']}")
+
 
     client.connect(cfg["MQTT_HOST"], cfg["MQTT_PORT"], keepalive=60)
     client.loop_forever()
