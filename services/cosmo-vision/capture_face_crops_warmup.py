@@ -289,6 +289,7 @@ def run_capture(
     cam_fps: int = 15,
     quality: int = 80,
     min_score: float = 0.70,
+    model_selection: int = 0,
     min_face_px: int = 140,
     pad_ratio: float = 0.25,
     min_brightness: float = 45.0,
@@ -351,7 +352,12 @@ def run_capture(
         print("Starting rpicam-vid...")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
 
-    detector = mp_face.FaceDetection(model_selection=0, min_detection_confidence=min_score)
+    #detector = mp_face.FaceDetection(model_selection=0, min_detection_confidence=min_score)
+    detector = mp_face.FaceDetection(
+        model_selection=model_selection,
+        min_detection_confidence=min_score
+    )
+
 
     # Identify session (optional)
     session = requests.Session() if identify_url else None
@@ -608,6 +614,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Face selection / crop parameters
     ap.add_argument("--min_score", type=float, default=0.70, help="Require detection score >= this")
+    ap.add_argument("--model-selection", type=int, default=0, choices=[0, 1],
+                help="MediaPipe model: 0=short-range, 1=long-range")
     ap.add_argument("--min_face_px", type=int, default=140, help="Require face bbox width/height >= this")
     ap.add_argument("--pad_ratio", type=float, default=0.25, help="Pad around bbox")
 
@@ -654,6 +662,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         cam_fps=args.cam_fps,
         quality=args.quality,
         min_score=args.min_score,
+        model_selection=args.model_selection,
         min_face_px=args.min_face_px,
         pad_ratio=args.pad_ratio,
         min_brightness=args.min_brightness,
