@@ -5,7 +5,7 @@ import argparse
 import random
 from PIL import Image
 import requests
-
+import shutil
 from capture_face_crops_warmup import run_capture
 
 FACES_SERVER_URL = "http://10.2.1.137:8008"
@@ -90,6 +90,17 @@ def uploader(name, outdir="enrollments"):
             except Exception:
                 pass
 
+def delete_dir(name, out_dir="enrollments"):
+    directory_path = Path(out_dir) / name
+    try:
+        if directory_path.exists():
+            shutil.rmtree(directory_path)
+            print(f"[CLEANUP] Removed '{directory_path}'.")
+        else:
+            print(f"[CLEANUP] Nothing to remove (missing): '{directory_path}'.")
+    except Exception as e:
+        print(f"[CLEANUP] Error removing '{directory_path}': {e}")
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -168,6 +179,15 @@ def main():
         f"embeddings_added={result.get('embeddings_added')} failed={result.get('failed')} "
         f"person_id={result.get('person_id')}"
     )
+
+    # delete data in pi
+    emb_added = int(result.get("embeddings_added") or 0)
+    failed = int(result.get("failed") or 0)
+
+    if failed == 0 and emb_added > 0:
+        delete_dir(name=args.name, out_dir=args.outdir)
+    else:
+        print(f"[CLEANUP] Skipping delete (embeddings_added={emb_added}, failed={failed})")
 
 
 if __name__ == "__main__":
