@@ -614,7 +614,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Face selection / crop parameters
     ap.add_argument("--min_score", type=float, default=0.70, help="Require detection score >= this")
-    ap.add_argument("--model-selection", type=int, default=0, choices=[0, 1],
+    ap.add_argument("--model_selection", type=int, default=0, choices=[0, 1],
                 help="MediaPipe model: 0=short-range, 1=long-range")
     ap.add_argument("--min_face_px", type=int, default=140, help="Require face bbox width/height >= this")
     ap.add_argument("--pad_ratio", type=float, default=0.25, help="Pad around bbox")
