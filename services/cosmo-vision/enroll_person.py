@@ -98,9 +98,35 @@ def main():
     ap.add_argument("--count", type=int, default=50)
     ap.add_argument("--warmup", type=int, default=10)
     ap.add_argument("--preview", action="store_true")
+
+    # ---- NEW: capture tuning ----
+    ap.add_argument("--far", action="store_true",
+                    help="Relax capture gates for farther faces (still uses model_selection=0)")
+    ap.add_argument("--min_face_px", type=int, default=140)
+    ap.add_argument("--min_score", type=float, default=0.70)
+    ap.add_argument("--pad_ratio", type=float, default=0.25)
+    ap.add_argument("--min_sharpness", type=float, default=60.0)
+    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=480)
+
     args = ap.parse_args()
 
-    print(f"[ENROLL] starting capture for name='{args.name}'")
+    # Profile: relaxed gates for farther faces (keep model_selection=0)
+    if args.far:
+        # Good starting point for "too small" problems
+        cap_min_face_px = 90        # was 140
+        cap_min_score   = 0.55      # was 0.70
+        cap_pad_ratio   = 0.18      # smaller pad keeps the face larger in the crop
+        cap_min_sharp   = 40.0      # was 60
+        cap_w, cap_h    = 960, 540  # higher res helps far faces register larger (optional but helpful)
+    else:
+        cap_min_face_px = args.min_face_px
+        cap_min_score   = args.min_score
+        cap_pad_ratio   = args.pad_ratio
+        cap_min_sharp   = args.min_sharpness
+        cap_w, cap_h    = args.width, args.height
+
+    print(f"[ENROLL] starting capture for name='{args.name}' (far={args.far})")
     cap = run_capture(
         name=args.name,
         outdir=args.outdir,
@@ -108,6 +134,15 @@ def main():
         warmup=args.warmup,
         preview=args.preview,
         quiet=False,
+
+        # ---- pass the gates down into capture ----
+        model_selection=0,          # preserve mode 0
+        min_face_px=cap_min_face_px,
+        min_score=cap_min_score,
+        pad_ratio=cap_pad_ratio,
+        min_sharpness=cap_min_sharp,
+        width=cap_w,
+        height=cap_h,
     )
 
     if not cap.ok:
@@ -117,14 +152,12 @@ def main():
 
     print("[ENROLL] capture complete, running local validation...")
     res_val = validate_local(name=args.name, outdir=args.outdir, expected_count=cap.count_target)
-
     if res_val["status"] != 200:
         print(f"[ENROLL] local validation failed: {res_val}")
         return
 
     print("[ENROLL] uploading to face server...")
     res_up = uploader(name=args.name, outdir=args.outdir)
-
     if res_up["status"] != 200:
         print(f"[ENROLL] upload/enroll failed: {res_up}")
         return
