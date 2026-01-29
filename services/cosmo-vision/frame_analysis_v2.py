@@ -275,9 +275,10 @@ def main():
     C_floor = int(np.count_nonzero(floor_mask[:, x1:x2]))
     R_floor = int(np.count_nonzero(floor_mask[:, x2:w]))
 
-    L_floor_frac = (L_floor / 255) / L_pixels
-    C_floor_frac = (C_floor / 255) / C_pixels
-    R_floor_frac = (R_floor / 255) / R_pixels
+    L_floor_frac = L_floor / L_pixels
+    C_floor_frac = C_floor / C_pixels
+    R_floor_frac = R_floor / R_pixels
+
 
     floor_fracs = [L_floor_frac, C_floor_frac, R_floor_frac]
     labels = ["L", "C", "R"]
