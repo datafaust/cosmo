@@ -340,7 +340,7 @@ def main():
         f"BEST:{best_label}  bias:{turn_bias:+.1f}  conf:{confidence:.2f}",
         (10, y_text),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
+        0.5,
         (0, 0, 0),  # black text reads better on highlight
         2,
         cv2.LINE_AA
