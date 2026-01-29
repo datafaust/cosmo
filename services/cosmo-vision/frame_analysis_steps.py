@@ -169,6 +169,28 @@ def serve_folder(out_dir, host, port, seconds):
     finally:
         httpd.server_close()
 
+def highlight_zone(img, y0, h, w, x1, x2, best_i, alpha=0.25):
+    """
+    Draw a translucent highlight over the chosen zone in the ROI.
+    best_i: 0=L, 1=C, 2=R
+    """
+    overlay = img.copy()
+
+    if best_i == 0:
+        xa, xb = 0, x1
+    elif best_i == 1:
+        xa, xb = x1, x2
+    else:
+        xa, xb = x2, w
+
+    # highlight only within ROI (y0..h)
+    cv2.rectangle(overlay, (xa, y0), (xb - 1, h - 1), (0, 255, 255), -1)
+
+    # blend overlay onto image
+    cv2.addWeighted(overlay, alpha, img, 1 - alpha, 0, dst=img)
+    return img
+
+
 
 def main():
     ap = argparse.ArgumentParser(description="Step-by-step frame analysis (ROI, edges, contours, threshold)")
@@ -281,9 +303,49 @@ def main():
     C_occ = int(np.count_nonzero(mask[:, x1:x2]))
     R_occ = int(np.count_nonzero(mask[:, x2:w]))
 
+        # --- NEW: normalize to per-zone occupancy fraction (0..1) ---
+    roi_h = mask.shape[0]
+    L_pixels = roi_h * x1
+    C_pixels = roi_h * (x2 - x1)
+    R_pixels = roi_h * (w - x2)
+
+    L_frac = L_occ / L_pixels
+    C_frac = C_occ / C_pixels
+    R_frac = R_occ / R_pixels
+
+    # --- NEW: pick direction based on "most open" (highest white fraction) ---
+    fracs = [L_frac, C_frac, R_frac]
+    labels = ["L", "C", "R"]
+    best_i = int(np.argmax(fracs))
+    best_label = labels[best_i]
+
+    # turn_bias contract: -1 left, 0 center, +1 right
+    turn_bias = [-1.0, 0.0, 1.0][best_i]
+
+    # --- NEW: confidence based on separation of best vs second-best ---
+    sorted_fracs = sorted(fracs, reverse=True)
+    best = sorted_fracs[0]
+    second = sorted_fracs[1]
+    # relative separation; clamp to [0,1]
+    confidence = (best - second) / max(best, 1e-9)
+    confidence = max(0.0, min(1.0, confidence))
+
+
     step4 = draw_roi_and_zones(img, y0, y1)
-    cv2.putText(step4, f"THRESH OCCUPIED  L:{L_occ}  C:{C_occ}  R:{R_occ}",
-                (10, y_text), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2, cv2.LINE_AA)
+    step4 = highlight_zone(step4, y0, h, w, x1, x2, best_i, alpha=0.25)
+
+    cv2.putText(
+        step4,
+        f"THRESH OPEN(frac)  L:{L_frac:.2f}  C:{C_frac:.2f}  R:{R_frac:.2f}  "
+        f"BEST:{best_label}  bias:{turn_bias:+.1f}  conf:{confidence:.2f}",
+        (10, y_text),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 0, 0),  # black text reads better on highlight
+        2,
+        cv2.LINE_AA
+    )
+
     write_image(os.path.join(args.out_dir, "04_threshold_overlay.jpg"), step4)
 
     print("[frame_analysis] Wrote step images to:", args.out_dir)
