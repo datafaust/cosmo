@@ -15,9 +15,12 @@ import numpy as np
 from PIL import Image, ImageDraw
 import mediapipe as mp
 import requests
-
 import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
+
+# Local module (keep next to this file)
+from object_detect_client import ObjectDetectClient, det_signature
+
 
 # ---------------- MJPEG parsing + decode ----------------
 SOI = b"\xff\xd8"
@@ -26,6 +29,13 @@ EOI = b"\xff\xd9"
 
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
+
+
+def env_bool(key: str, default: bool = False) -> bool:
+    v = os.getenv(key, "")
+    if v == "":
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "y", "on")
 
 
 def env_int(key: str, default: int) -> int:
@@ -72,8 +82,8 @@ def mjpeg_frames(proc, chunk_size=8192, max_buf_bytes=2_000_000):
                     del buf[:start]
                 break
 
-            jpg = bytes(buf[start:end + 2])
-            del buf[:end + 2]
+            jpg = bytes(buf[start : end + 2])
+            del buf[: end + 2]
 
             try:
                 img = Image.open(io.BytesIO(jpg)).convert("RGB")
@@ -141,7 +151,6 @@ class HudPoller:
                     with self._lock:
                         self._lines = [str(x) for x in lines][: self.max_lines]
             except Exception:
-                # silent fail; overlay will just show last good lines (or none)
                 pass
 
             self._stop.wait(self.period)
@@ -217,7 +226,7 @@ def make_preview_handler(framebuf: FrameBuffer):
   <head><meta charset="utf-8"><title>Cosmo Camera Preview</title></head>
   <body style="margin:0;background:#111;color:#ddd;font-family:sans-serif">
     <div style="padding:10px">
-      Cosmo Camera Preview (annotated + HUD overlay)
+      Cosmo Camera Preview (faces + objects + HUD)
     </div>
     <img src="/stream.mjpg" style="max-width:100vw;max-height:90vh;display:block;margin:auto"/>
     <div style="padding:10px;font-size:12px;opacity:0.7">
@@ -284,7 +293,7 @@ def start_preview_server(framebuf: FrameBuffer, host: str, port: int):
     return server
 
 
-# ---------------- Drawing overlays (tracks + HUD) ----------------
+# ---------------- Drawing overlays (tracks + HUD + objects) ----------------
 def _draw_text_block(
     draw: ImageDraw.ImageDraw,
     x: int,
@@ -296,14 +305,9 @@ def _draw_text_block(
     bg=(0, 0, 0),
     fg=(255, 255, 255),
 ):
-    """
-    Draw a simple multiline text box with a background rectangle.
-    Uses default PIL font (no external dependencies).
-    """
     if not lines:
         return
 
-    # measure
     widths = []
     heights = []
     for ln in lines:
@@ -322,6 +326,29 @@ def _draw_text_block(
         yy += hh + line_gap
 
 
+def _draw_object_boxes(draw: ImageDraw.ImageDraw, dets: List[dict]):
+    """
+    dets format: [{"label":"...", "score":0.9, "bbox_xyxy":[x0,y0,x1,y1]}, ...]
+    """
+    for d in dets or []:
+        try:
+            label = str(d.get("label", "obj"))
+            score = float(d.get("score", 0.0))
+            x0, y0, x1, y1 = d.get("bbox_xyxy", [0, 0, 0, 0])
+            x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
+        except Exception:
+            continue
+
+        draw.rectangle([x0, y0, x1, y1], outline=(0, 200, 255), width=2)
+        txt = f"{label} {score:.2f}"
+        box = draw.textbbox((0, 0), txt)
+        tw, th = (box[2] - box[0]), (box[3] - box[1])
+        pad = 3
+        ty0 = max(0, y0 - (th + 2 * pad))
+        draw.rectangle([x0, ty0, x0 + tw + 2 * pad, ty0 + th + 2 * pad], fill=(0, 0, 0))
+        draw.text((x0 + pad, ty0 + pad), txt, fill=(0, 200, 255))
+
+
 def draw_preview_overlays(
     frame_rgb: np.ndarray,
     tracks: Dict[int, Track],
@@ -331,11 +358,17 @@ def draw_preview_overlays(
     draw_track_overlay: bool,
     hud_lines: List[str],
     draw_hud_overlay: bool,
+    # objects
+    obj_dets: Optional[List[dict]] = None,
+    obj_enabled: bool = False,
+    obj_age_s: Optional[float] = None,
+    # telemetry / mode flag
+    search_on: bool = False,
 ) -> np.ndarray:
     img = Image.fromarray(frame_rgb)
     draw = ImageDraw.Draw(img)
 
-    # Track boxes/labels
+    # Face track boxes/labels
     if draw_track_overlay:
         for tid, tr in tracks.items():
             if (now - tr.last_seen) > ttl_s:
@@ -346,10 +379,7 @@ def draw_preview_overlays(
 
             name = tr.name if tr.name else "unknown"
             score = tr.score
-            if score is not None and score >= 0:
-                label = f"{name} ({score:.2f}) id={tid}"
-            else:
-                label = f"{name} id={tid}"
+            label = f"{name} ({score:.2f}) id={tid}" if score is not None and score >= 0 else f"{name} id={tid}"
 
             box = draw.textbbox((0, 0), label)
             text_w = box[2] - box[0]
@@ -363,9 +393,25 @@ def draw_preview_overlays(
             draw.rectangle([tx0, ty0, tx1, ty1], fill=(0, 0, 0))
             draw.text((tx0 + pad, ty0 + pad), label, fill=(255, 255, 255))
 
-    # HUD overlay block (top-left)
+    # Object boxes (draw after faces so they can overlap cleanly)
+    if obj_enabled and obj_dets:
+        _draw_object_boxes(draw, obj_dets)
+
+    # HUD block (top-left)
     if draw_hud_overlay and hud_lines:
         _draw_text_block(draw, 10, 10, hud_lines[:12], bg=(0, 0, 0), fg=(255, 255, 255))
+
+    # Telemetry mini-line (bottom-left)
+    # Keeps it compact: shows search mode + obj state
+    telem = f"search={'ON' if search_on else 'OFF'} | obj={'ON' if obj_enabled else 'OFF'}"
+    if obj_age_s is not None:
+        telem += f" | obj_age={obj_age_s:.2f}s"
+    box = draw.textbbox((0, 0), telem)
+    tw, th = (box[2] - box[0]), (box[3] - box[1])
+    pad = 3
+    x0, y0 = 10, max(0, img.size[1] - (th + 2 * pad + 10))
+    draw.rectangle([x0, y0, x0 + tw + 2 * pad, y0 + th + 2 * pad], fill=(0, 0, 0))
+    draw.text((x0 + pad, y0 + pad), telem, fill=(255, 255, 255))
 
     return np.array(img)
 
@@ -415,7 +461,6 @@ def resolve_hud_url(args) -> str:
     if args.hud_url:
         return args.hud_url
 
-    # default based on envs commonly used by cosmo-hud
     host = env_str("HUD_HTTP_HOST", "127.0.0.1")
     port = env_int("HUD_HTTP_PORT", 8090)
     path = env_str("HUD_LINES_PATH", "/hud/lines")
@@ -424,16 +469,36 @@ def resolve_hud_url(args) -> str:
     return f"http://{host}:{port}{path}"
 
 
+def resolve_object_server_base(args) -> str:
+    """
+    Resolve base URL for object detection endpoint.
+    Priority:
+      1) OBJECT_SERVER_URL env
+      2) FACES_SERVER_URL (same host)
+      3) legacy win-ip/port
+    """
+    base = env_str("OBJECT_SERVER_URL", "").rstrip("/")
+    if base:
+        return base
+
+    if args.faces_server_url:
+        return args.faces_server_url.rstrip("/")
+
+    if args.win_ip:
+        return f"http://{args.win_ip}:{args.port}"
+
+    return ""
+
+
 # ---------------- Main ----------------
 def main():
-    # Load config.env from working directory (dev_run/systemd will cd here)
     load_dotenv("config.env", override=False)
 
     ap = argparse.ArgumentParser()
 
     # Faces server
     ap.add_argument("--faces-server-url", default=env_str("FACES_SERVER_URL", ""),
-                    help="Faces server base URL, e.g. http://10.2.1.50:8001")
+                    help="Faces server base URL, e.g. http://10.2.1.50:8008")
     ap.add_argument("--identify-path", default=env_str("FACES_IDENTIFY_PATH", "/identify"),
                     help="Identify endpoint path, default: /identify")
 
@@ -451,9 +516,9 @@ def main():
     ap.add_argument("--cam-fps", type=int, default=env_int("FPS", 15))
     ap.add_argument("--quality", type=int, default=env_int("JPEG_QUALITY", 80))
 
-    # Detection / tracking knobs
+    # Face detection / tracking knobs
     ap.add_argument("--detect-every-n", type=int, default=env_int("DETECT_EVERY_N", 5),
-                    help="Run MediaPipe detection every N frames")
+                    help="Run MediaPipe face detection every N frames")
     ap.add_argument("--identify-period", type=float, default=env_float("IDENTIFY_PERIOD", 1.0),
                     help="Max identify calls per track per second")
     ap.add_argument("--track-ttl", type=float, default=env_float("TRACK_TTL", 1.5),
@@ -495,7 +560,74 @@ def main():
 
     mqtt_client, mqtt_cfg = mqtt_connect_from_env()
 
-    # Start HUD poller only if preview is enabled (HUD overlay is for the preview)
+    # ---------------- Object detection client (server-side) ----------------
+    obj_base = resolve_object_server_base(args)
+    obj_path = env_str("OBJECT_DETECT_PATH", "/object/detect")
+    obj_threshold = env_float("OBJECT_DETECT_THRESHOLD", 0.45)
+    obj_max_results = env_int("OBJECT_DETECT_MAX_RESULTS", 3)
+    obj_every_n = env_int("OBJECT_DETECT_EVERY_N", 12)
+    obj_timeout_s = env_float("OBJECT_DETECT_TIMEOUT_S", 2.0)
+    obj_stale_s = env_float("OBJECT_DETECT_STALE_S", 1.5)
+
+    obj_preview_overlay = env_bool("OBJECT_PREVIEW_OVERLAY", True)
+    obj_publish_enable = env_bool("OBJECT_PUBLISH_ENABLE", True)
+    obj_topic = env_str("MQTT_TOPIC_OBJECT_DETECTIONS", "cosmo/vision/object_detections")
+    obj_pub_interval = env_float("OBJECT_PUBLISH_INTERVAL_S", 0.75)
+
+    obj_client = ObjectDetectClient(
+        server_url=obj_base,
+        detect_path=obj_path,
+        threshold=obj_threshold,
+        max_results=obj_max_results,
+        timeout_s=obj_timeout_s,
+        detect_every_n=obj_every_n,
+        stale_s=obj_stale_s,
+    )
+    obj_client.start()
+    obj_client.set_enabled(False)  # toggled by search mode
+
+    if obj_base:
+        print(f"[OBJ] ready {obj_base}{obj_path} every_n={obj_every_n} thresh={obj_threshold} max={obj_max_results}")
+    else:
+        print("[OBJ] WARNING: no OBJECT_SERVER_URL/FACES_SERVER_URL/win-ip set; object detection will stay inert")
+
+    # ---------------- Search mode subscription (from brain) ----------------
+    topic_mode = env_str("MQTT_TOPIC_VISION_MODE", "cosmo/vision/mode")
+
+    mode_lock = threading.Lock()
+    mode_state = {"enabled": False, "mode": "", "request_id": None, "session_id": None, "corr_id": None, "ts": 0}
+
+    def on_mqtt_message(client, userdata, msg):
+        if msg.topic != topic_mode:
+            return
+        try:
+            p = json.loads((msg.payload or b"").decode("utf-8"))
+        except Exception:
+            return
+
+        enabled = bool(p.get("enabled"))
+        mode = str(p.get("mode") or "")
+        with mode_lock:
+            mode_state.update(
+                {
+                    "enabled": enabled,
+                    "mode": mode,
+                    "request_id": p.get("request_id"),
+                    "session_id": p.get("session_id"),
+                    "corr_id": p.get("corr_id"),
+                    "ts": int(p.get("ts") or 0),
+                }
+            )
+
+        # Object detect only ON in search mode
+        obj_on = enabled and (mode.lower() == "search")
+        obj_client.set_enabled(obj_on)
+
+    mqtt_client.on_message = on_mqtt_message
+    mqtt_client.subscribe(topic_mode, qos=0)
+    print(f"[MODE] subscribed to {topic_mode}")
+
+    # ---------------- HUD poller ----------------
     hud_poller: Optional[HudPoller] = None
     if args.preview and args.hud_enable:
         hud_url = resolve_hud_url(args)
@@ -503,6 +635,7 @@ def main():
         hud_poller.start()
         print(f"[HUD] enabled url={hud_url} hz={args.hud_hz} max_lines={args.hud_max_lines}")
 
+    # ---------------- Camera + preview ----------------
     cmd = [
         "rpicam-vid",
         "-t", "0",
@@ -529,7 +662,14 @@ def main():
     next_id = 1
     frame_i = 0
 
-    # MediaPipe detector (context-managed to be safe)
+    # Object publish de-dupe
+    obj_last_pub_ts = 0.0
+    obj_last_sig = None
+
+    # telemetry printing
+    last_stat = 0.0
+
+    # MediaPipe face detector
     mp_face = mp.solutions.face_detection
     with mp_face.FaceDetection(model_selection=0, min_detection_confidence=0.6) as detector:
         try:
@@ -537,10 +677,27 @@ def main():
                 frame_i += 1
                 now = time.time()
 
-                # --- Preview update (annotated + HUD) ---
+                # feed object detect client (it internally decides cadence + enabled)
+                obj_client.submit_frame(frame_i, raw_jpg)
+
+                # read mode state once per frame (cheap)
+                with mode_lock:
+                    search_on = bool(mode_state.get("enabled")) and str(mode_state.get("mode", "")).lower() == "search"
+                    req_id = mode_state.get("request_id")
+                    sess_id = mode_state.get("session_id")
+                    corr_id = mode_state.get("corr_id")
+
+                # Get latest object dets for preview/publish (no blocking)
+                obj_dets, obj_ts = obj_client.get_latest()
+                obj_age = (now - obj_ts) if obj_ts else None
+                obj_fresh = bool(obj_dets) and obj_client.is_fresh(obj_ts, now=now)
+
+                # --- Preview update (faces + HUD + objects) ---
                 if args.preview and (frame_i % max(1, args.preview_every_n) == 0):
                     hud_lines = hud_poller.lines() if hud_poller else []
-                    if args.preview_overlay or (args.hud_enable and hud_lines):
+                    need_overlay = args.preview_overlay or (args.hud_enable and hud_lines) or (obj_preview_overlay and obj_fresh)
+
+                    if need_overlay:
                         annotated_rgb = draw_preview_overlays(
                             frame_rgb,
                             tracks,
@@ -549,14 +706,42 @@ def main():
                             draw_track_overlay=args.preview_overlay,
                             hud_lines=hud_lines,
                             draw_hud_overlay=bool(args.hud_enable),
+                            obj_dets=(obj_dets if (obj_preview_overlay and obj_fresh) else None),
+                            obj_enabled=bool(obj_client.enabled) if hasattr(obj_client, "enabled") else search_on,
+                            obj_age_s=obj_age,
+                            search_on=search_on,
                         )
                         preview_jpg = encode_jpeg_bytes(annotated_rgb, quality=args.preview_quality)
                     else:
                         preview_jpg = raw_jpg
+
                     framebuf.update(preview_jpg)
 
-                # --- Detection decimation ---
+                # Optional: publish object detections while in search mode (even if preview is off)
+                if obj_publish_enable and search_on and obj_fresh:
+                    sig = det_signature(obj_dets)
+                    if (now - obj_last_pub_ts) >= obj_pub_interval or sig != obj_last_sig:
+                        mqtt_publish(
+                            mqtt_client,
+                            obj_topic,
+                            {
+                                "ts": int(now),
+                                "dets": obj_dets,
+                                "request_id": req_id,
+                                "session_id": sess_id,
+                                "corr_id": corr_id,
+                                "search_mode": True,
+                            },
+                        )
+                        obj_last_pub_ts = now
+                        obj_last_sig = sig
+
+                # --- Face detection decimation ---
                 if args.detect_every_n > 1 and (frame_i % args.detect_every_n) != 0:
+                    # still print periodic telemetry
+                    if now - last_stat > 2.0:
+                        last_stat = now
+                        print(f"[STAT] search={search_on} obj_fresh={obj_fresh} obj_dets={len(obj_dets or [])} obj_age={(obj_age or 999):.2f}s")
                     continue
 
                 h, w, _ = frame_rgb.shape
@@ -657,7 +842,6 @@ def main():
                                 tr.name = candidate
                                 tr.last_good_name_time = now
 
-                                # Publish known identity (transition or periodic)
                                 if tr.name != "unknown":
                                     should_publish = (tr.name != tr.last_published_name)
                                     if mqtt_cfg["publish_interval"] > 0:
@@ -690,7 +874,7 @@ def main():
                             tr.name = "unknown"
                             tr.confirm_hits = 0
 
-                # 5) print status
+                # 5) console output (faces)
                 if not det_to_track:
                     print("No face")
                 else:
@@ -701,10 +885,20 @@ def main():
                         parts.append(f"id={tid} {label} (det={det_score:.2f})")
                     print(" | ".join(parts))
 
+                # periodic telemetry
+                if now - last_stat > 2.0:
+                    last_stat = now
+                    print(f"[STAT] search={search_on} obj_fresh={obj_fresh} obj_dets={len(obj_dets or [])} obj_age={(obj_age or 999):.2f}s")
+
         except KeyboardInterrupt:
             print("\nStopping...")
 
         finally:
+            try:
+                obj_client.stop()
+            except Exception:
+                pass
+
             if proc.poll() is None:
                 proc.terminate()
                 try:

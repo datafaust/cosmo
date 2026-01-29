@@ -12,6 +12,18 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException
 from pydantic import BaseModel
 from insightface.app import FaceAnalysis
 
+from dotenv import load_dotenv
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Load env before reading toggles (so uvicorn-run respects config.env)
+for fn in ("config.env", ".env"):
+    fp = os.path.join(BASE_DIR, fn)
+    if os.path.exists(fp):
+        load_dotenv(fp, override=True)
+        break
+
+
 # ============================================================
 # Object detection toggle (OFF by default)
 #
@@ -34,7 +46,7 @@ OBJECT_DETECT_ENABLED = _env_bool("ENABLE_OBJECT_DETECT", "0")
 ap = argparse.ArgumentParser(add_help=False)
 ap.add_argument("--enable-objects", action="store_true", default=False)
 ap.add_argument("--host", default=os.getenv("HOST", "0.0.0.0"))
-ap.add_argument("--port", type=int, default=int(os.getenv("PORT", "8000")))
+ap.add_argument("--port", type=int, default=int(os.getenv("PORT", "8008")))
 _args, _unknown = ap.parse_known_args()
 
 # If user ran `python server.py --enable-objects`, override env setting
@@ -64,7 +76,7 @@ if OBJECT_DETECT_ENABLED:
     from mediapipe.tasks.python import vision as mp_vision
 
 # --------- Face DB / embeddings ----------
-DB_PATH = "faces.db"
+DB_PATH = os.getenv("FACES_DB_PATH", os.path.join(BASE_DIR, "faces.db"))
 EMB_DIM_DEFAULT = 512  # most InsightFace packs use 512-dim embeddings
 
 
