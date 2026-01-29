@@ -27,3 +27,4 @@ soundfile>=0.12.1
 #
 # Option B: faster-whisper (heavier; may be too slow on Pi 4 without optimization)
 # faster-whisper>=1.0.3
+setuptools>=65
