@@ -199,8 +199,13 @@ def main() -> int:
     signal.signal(signal.SIGTERM, shutdown)
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(latest, stop))
+    server.timeout = 0.25  # makes handle_request() return regularly
+
     try:
-        server.serve_forever(poll_interval=0.25)
+        while not stop.is_set():
+            server.handle_request()
+    except KeyboardInterrupt:
+        stop.set()
     finally:
         stop.set()
         server.server_close()
