@@ -63,6 +63,8 @@ DEFAULT_TOPIC_BRAIN_EVENT = "cosmo/brain/event"
 DEFAULT_TOPIC_BRAIN_DECISION = "cosmo/brain/decision"
 DEFAULT_TOPIC_BRAIN_HANDLED = "cosmo/brain/handled"
 DEFAULT_TOPIC_VISION_ENROLL_REQUEST = "cosmo/vision/enroll_request"
+DEFAULT_TOPIC_VISION_MODE = "cosmo/vision/mode"
+
 
 
 # ----------------------------
@@ -185,6 +187,31 @@ def publish_enroll_request(
         "ts": int(ts),
         "person_id": person_id,
         "display_name": display_name,
+    }
+    if request_id:
+        payload["request_id"] = request_id
+    if session_id:
+        payload["session_id"] = session_id
+    if corr_id:
+        payload["corr_id"] = corr_id
+
+    publish_json(client, topic, payload, retain=False)
+
+def publish_vision_mode(
+    client: mqtt.Client,
+    topic: str,
+    *,
+    mode: str,
+    enabled: bool,
+    ts: int,
+    request_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+    corr_id: Optional[str] = None,
+) -> None:
+    payload: Dict[str, Any] = {
+        "ts": int(ts),
+        "mode": str(mode),
+        "enabled": bool(enabled),
     }
     if request_id:
         payload["request_id"] = request_id
@@ -431,6 +458,20 @@ def _try_parse_enroll_intent(text: str) -> Optional[Dict[str, Any]]:
     return {"type": "enroll", "name": (m2.group(1) or "").strip()}
 
 
+# ----------------------------
+# Search mode parsing (VAD-friendly)
+# ----------------------------
+_RE_SEARCH_ON  = re.compile(r"^\s*start\s+search(?:\s+mode)?\s*$", re.I)
+_RE_SEARCH_OFF = re.compile(r"^\s*stop\s+search(?:\s+mode)?\s*$", re.I)
+
+def _try_parse_search_mode_intent(text: str) -> Optional[Dict[str, Any]]:
+    t = (text or "").strip()
+    if _RE_SEARCH_ON.match(t):
+        return {"type": "search_mode", "enabled": True}
+    if _RE_SEARCH_OFF.match(t):
+        return {"type": "search_mode", "enabled": False}
+    return None
+
 
 
 def handle_transcript_message(
@@ -564,6 +605,58 @@ def handle_transcript_message(
         # Unknown enroll intent type: fail closed (still handled)
         publish_say(client, cfg["TOPIC_SPEECH_SAY"], "Sorry. I did not understand that enrollment request.")
         return
+
+    # ------------------------------------------------------------
+    # 2) Try SEARCH MODE toggle next (do NOT ack false yet)
+    # ------------------------------------------------------------
+    search_intent = _try_parse_search_mode_intent(text)
+    if search_intent:
+        enabled = bool(search_intent.get("enabled", False))
+        ack_handled(True, "vision_search_mode_on" if enabled else "vision_search_mode_off")
+
+        # publish control message for vision service(s)
+        publish_vision_mode(
+            client,
+            cfg["TOPIC_VISION_MODE"],
+            mode="search",
+            enabled=enabled,
+            ts=ts,
+            request_id=request_id or None,
+            session_id=session_id or None,
+            corr_id=corr_id,
+        )
+
+        # say confirmation (short + clear)
+        publish_say(
+            client,
+            cfg["TOPIC_SPEECH_SAY"],
+            "Okay. Search mode started." if enabled else "Okay. Search mode stopped.",
+        )
+
+        # log (best-effort)
+        try:
+            log_task(
+                db,
+                "vision_mode",
+                ts=ts,
+                person_id="",
+                meta_json=json.dumps(
+                    {
+                        "mode": "search",
+                        "enabled": enabled,
+                        "request_id": request_id,
+                        "session_id": session_id,
+                        "corr_id": corr_id,
+                        "source": "audio_transcript",
+                        "text": text,
+                    }
+                ),
+            )
+        except Exception:
+            pass
+
+        return
+    
 
     # ------------------------------------------------------------
     # 2) Try FACTS skill next
@@ -930,6 +1023,7 @@ def main():
         "TOPIC_BRAIN_DECISION": os.getenv("MQTT_TOPIC_BRAIN_DECISION", DEFAULT_TOPIC_BRAIN_DECISION),
         "TOPIC_BRAIN_HANDLED": os.getenv("MQTT_TOPIC_BRAIN_HANDLED", DEFAULT_TOPIC_BRAIN_HANDLED),
         "TOPIC_VISION_ENROLL_REQUEST" : os.getenv("MQTT_TOPIC_VISION_ENROLL_REQUEST", DEFAULT_TOPIC_VISION_ENROLL_REQUEST),
+        "TOPIC_VISION_MODE": os.getenv("MQTT_TOPIC_VISION_MODE", DEFAULT_TOPIC_VISION_MODE),
         # Fact controls
         "FACT_REQUIRE_PREFIX": getenv_bool("FACT_REQUIRE_PREFIX", True),
         "FACT_ALLOW_BARE_STATEMENTS": getenv_bool("FACT_ALLOW_BARE_STATEMENTS", False),
@@ -964,6 +1058,8 @@ def main():
     print(f"[brain] greet_mode={cfg['GREET_PUBLISH_MODE']} greet_topic={cfg['TOPIC_AUDIO_GREET']}")
     print(f"[brain] connecting MQTT {cfg['MQTT_HOST']}:{cfg['MQTT_PORT']}")
     print(f"[brain] enroll_topic={cfg['TOPIC_VISION_ENROLL_REQUEST']}")
+    print(f"[brain] vision_mode_topic={cfg['TOPIC_VISION_MODE']}")
+
 
 
     client.connect(cfg["MQTT_HOST"], cfg["MQTT_PORT"], keepalive=60)
