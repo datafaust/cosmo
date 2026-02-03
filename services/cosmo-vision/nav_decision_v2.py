@@ -2,21 +2,17 @@
 """
 nav_decision_v2.py
 
-V2 navigation decision for a single BGR frame:
-
-- ROI = bottom roi_frac of image
+V1 vision navigation decision:
+- ROI = bottom roi_frac of frame
 - Split ROI into L/C/R zones
-- Floor-likeness: pixels similar to bottom-center "floor patch" in Lab a/b
-- Edge penalty: Canny edges in ROI
-- open_score = floor_frac - k_edge * edge_frac
-- confidence = separation between best and second-best open_score (0..1-ish)
+- Floor-likeness: pixels close to a "floor patch" sample in Lab a/b space
+- Edge penalty: Canny edge density in ROI
+- Fuse: open_score = floor_frac - k_edge * edge_frac
 
-Then apply simple V1 stability rules:
-- deadband: if confidence < conf_deadband -> output CENTER (bias 0)
-- hysteresis: if switching and confidence < conf_switch -> keep previous
-- hold: commit to a choice for hold_s seconds
+Adds a tiny hysteresis/hold to reduce thrash.
 
-This module is intentionally stateless except for the small `state` dict you pass in.
+Exports:
+  - NavDecisionV2: analyze(frame_bgr) -> dict with best_zone, turn_bias, confidence, metrics
 """
 
 import time
@@ -24,226 +20,220 @@ import cv2
 import numpy as np
 
 
-LABELS = ["L", "C", "R"]
-BIASES = [-1.0, 0.0, 1.0]
+def clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
 
 
-def compute_metrics(frame_bgr, cfg):
-    """
-    Compute raw per-frame metrics (no state machine).
-    Returns a dict with everything needed for overlay + logging + decision.
-    """
-    h, w = frame_bgr.shape[:2]
+class NavHold:
+    """Tiny state machine: hold a chosen zone for hold_ms unless switching is clearly better."""
+    def __init__(self, hold_ms=450, switch_margin=0.03, conf_switch=0.06, conf_drop=0.02):
+        self.hold_ms = int(hold_ms)
+        self.switch_margin = float(switch_margin)
+        self.conf_switch = float(conf_switch)
+        self.conf_drop = float(conf_drop)
 
-    roi_frac = float(cfg["roi_frac"])
-    roi_frac = max(0.10, min(0.95, roi_frac))
-    y0 = int(h * (1.0 - roi_frac))
-    y1 = h - 1
+        self.held_zone = None
+        self.hold_until_ms = 0
 
-    x1 = w // 3
-    x2 = (2 * w) // 3
+    def update(self, now_ms, proposed_zone, scores, confidence):
+        # If confidence collapses, allow immediate re-eval (no holding)
+        if confidence < self.conf_drop:
+            self.held_zone = None
+            self.hold_until_ms = 0
+            return proposed_zone, False  # not held
 
-    roi_bgr = frame_bgr[y0:h, 0:w]
-    roi_h = roi_bgr.shape[0]
+        # Initialize hold if none
+        if self.held_zone is None:
+            self.held_zone = proposed_zone
+            self.hold_until_ms = now_ms + self.hold_ms
+            return self.held_zone, True
 
-    # Floor patch: bottom-center region (within ROI)
-    patch_w_frac = max(0.08, min(0.60, float(cfg["patch_w_frac"])))
-    patch_h_frac = max(0.08, min(0.60, float(cfg["patch_h_frac"])))
+        # Still holding: only switch if it's clearly better
+        if now_ms < self.hold_until_ms and proposed_zone != self.held_zone:
+            if confidence >= self.conf_switch:
+                held_idx = {"L": 0, "C": 1, "R": 2}[self.held_zone]
+                prop_idx = {"L": 0, "C": 1, "R": 2}[proposed_zone]
+                if scores[prop_idx] >= scores[held_idx] + self.switch_margin:
+                    self.held_zone = proposed_zone
+                    self.hold_until_ms = now_ms + self.hold_ms
+            return self.held_zone, True
 
-    patch_w = int(w * patch_w_frac)
-    patch_h = int(roi_h * patch_h_frac)
-
-    patch_x0 = (w - patch_w) // 2
-    patch_x1 = patch_x0 + patch_w
-    patch_y1 = h
-    patch_y0 = max(y0, h - patch_h)
-
-    # --- Floor-likeness in Lab a/b space ---
-    roi_lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
-    patch_bgr = frame_bgr[patch_y0:patch_y1, patch_x0:patch_x1]
-    patch_lab = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2LAB)
-
-    patch_ab = patch_lab[:, :, 1:3].reshape(-1, 2).astype(np.float32)
-    mean_ab = patch_ab.mean(axis=0)  # [a_mean, b_mean]
-
-    roi_ab = roi_lab[:, :, 1:3].astype(np.float32)
-    diff = roi_ab - mean_ab
-
-    # avoid sqrt: compare squared distance to thresh^2
-    ab_thresh = max(5.0, float(cfg["ab_thresh"]))
-    thresh2 = ab_thresh * ab_thresh
-    dist2 = diff[:, :, 0] * diff[:, :, 0] + diff[:, :, 1] * diff[:, :, 1]
-    floor_mask = (dist2 <= thresh2).astype(np.uint8) * 255
-
-    # --- Edge penalty (Canny) ---
-    roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
-    edge1 = int(cfg["edge1"])
-    edge2 = int(cfg["edge2"])
-    edges = cv2.Canny(roi_gray, edge1, edge2)
-
-    # --- Zone fractions ---
-    zone_h = roi_h
-    L_pixels = zone_h * x1
-    C_pixels = zone_h * (x2 - x1)
-    R_pixels = zone_h * (w - x2)
-
-    L_floor = int(np.count_nonzero(floor_mask[:, 0:x1]))
-    C_floor = int(np.count_nonzero(floor_mask[:, x1:x2]))
-    R_floor = int(np.count_nonzero(floor_mask[:, x2:w]))
-
-    L_edges = int(np.count_nonzero(edges[:, 0:x1]))
-    C_edges = int(np.count_nonzero(edges[:, x1:x2]))
-    R_edges = int(np.count_nonzero(edges[:, x2:w]))
-
-    L_floor_frac = L_floor / max(L_pixels, 1)
-    C_floor_frac = C_floor / max(C_pixels, 1)
-    R_floor_frac = R_floor / max(R_pixels, 1)
-
-    L_edge_frac = L_edges / max(L_pixels, 1)
-    C_edge_frac = C_edges / max(C_pixels, 1)
-    R_edge_frac = R_edges / max(R_pixels, 1)
-
-    k_edge = max(0.0, float(cfg["k_edge"]))
-    open_L = L_floor_frac - k_edge * L_edge_frac
-    open_C = C_floor_frac - k_edge * C_edge_frac
-    open_R = R_floor_frac - k_edge * R_edge_frac
-
-    open_scores = [open_L, open_C, open_R]
-    raw_best_i = int(np.argmax(open_scores))
-
-    # confidence = normalized separation between best and second-best
-    sorted_scores = sorted(open_scores, reverse=True)
-    best = sorted_scores[0]
-    second = sorted_scores[1]
-    raw_conf = (best - second) / max(abs(best), 1e-9)
-    raw_conf = max(0.0, min(1.0, raw_conf))
-
-    return {
-        # geometry
-        "h": h, "w": w, "y0": y0, "y1": y1, "x1": x1, "x2": x2,
-        "patch_x0": patch_x0, "patch_x1": patch_x1, "patch_y0": patch_y0, "patch_y1": patch_y1,
-
-        # masks (for optional debug)
-        "floor_mask": floor_mask,
-        "edges": edges,
-
-        # raw metrics
-        "mean_a": float(mean_ab[0]),
-        "mean_b": float(mean_ab[1]),
-        "floor_L": L_floor_frac, "floor_C": C_floor_frac, "floor_R": R_floor_frac,
-        "edge_L": L_edge_frac, "edge_C": C_edge_frac, "edge_R": R_edge_frac,
-        "open_L": open_L, "open_C": open_C, "open_R": open_R,
-        "raw_best_i": raw_best_i,
-        "raw_best": LABELS[raw_best_i],
-        "raw_conf": raw_conf,
-    }
+        # Hold expired: accept proposed and start a new hold window
+        self.held_zone = proposed_zone
+        self.hold_until_ms = now_ms + self.hold_ms
+        return self.held_zone, True
 
 
-def decide(metrics, cfg, state, now=None):
-    """
-    Apply V1 thresholds/deadbands + hold/hysteresis.
+class NavDecisionV2:
+    def __init__(
+        self,
+        roi_frac=0.55,
+        patch_w_frac=0.22,
+        patch_h_frac=0.22,
+        ab_thresh=18.0,
+        edge1=80,
+        edge2=160,
+        k_edge=0.55,          # bump this up to penalize chair legs / thin edges more
+        open_min=0.20,        # if best open_score < this, treat as "blocked/low confidence"
+        bias_mode="discrete", # "discrete" or "continuous"
+        hold=None
+    ):
+        self.roi_frac = float(roi_frac)
+        self.patch_w_frac = float(patch_w_frac)
+        self.patch_h_frac = float(patch_h_frac)
+        self.ab_thresh = float(ab_thresh)
+        self.edge1 = int(edge1)
+        self.edge2 = int(edge2)
+        self.k_edge = float(k_edge)
+        self.open_min = float(open_min)
+        self.bias_mode = bias_mode
+        self.hold = hold if hold is not None else NavHold()
 
-    Returns decision dict:
-      best_zone, turn_bias, confidence, mode, open_scores...
-    Updates `state` in-place.
-    """
-    if now is None:
-        now = time.monotonic()
+        self._frame_id = 0
 
-    conf_deadband = float(cfg["conf_deadband"])   # e.g. 0.05
-    conf_switch = float(cfg["conf_switch"])       # e.g. 0.10
-    hold_s = float(cfg["hold_s"])                 # e.g. 0.50
-    open_min = float(cfg.get("open_min", 0.0))    # optional
+    def _roi_params(self, h, w):
+        roi_frac = clamp(self.roi_frac, 0.10, 0.95)
+        y0 = int(h * (1.0 - roi_frac))
+        y1 = h - 1
+        x1 = w // 3
+        x2 = (2 * w) // 3
+        return y0, y1, x1, x2
 
-    open_scores = [metrics["open_L"], metrics["open_C"], metrics["open_R"]]
-    raw_best_i = int(metrics["raw_best_i"])
-    raw_conf = float(metrics["raw_conf"])
+    def _patch_rect(self, h, w, y0):
+        roi_h = h - y0
+        pw = int(w * clamp(self.patch_w_frac, 0.08, 0.60))
+        ph = int(roi_h * clamp(self.patch_h_frac, 0.08, 0.60))
 
-    # init state defaults
-    if "chosen_i" not in state:
-        state["chosen_i"] = 1  # center
-    if "hold_until" not in state:
-        state["hold_until"] = 0.0
+        px0 = (w - pw) // 2
+        px1 = px0 + pw
+        py1 = h
+        py0 = max(y0, h - ph)
+        return px0, py0, pw, ph
 
-    mode = "raw"
-    chosen_i = state["chosen_i"]
+    def _zone_fracs(self, mask_0_255, x1, x2, w):
+        # mask is ROI-sized; pixels are 0/255
+        roi_h = mask_0_255.shape[0]
+        L_pixels = roi_h * x1
+        C_pixels = roi_h * (x2 - x1)
+        R_pixels = roi_h * (w - x2)
 
-    # Optional: if everything looks bad, treat as "no corridor"
-    if open_min > 0.0 and max(open_scores) < open_min:
-        mode = "open_min"
-        chosen_i = 1
-        out_conf = 0.0
-        out_best = "C"
-        out_bias = 0.0
-        state["chosen_i"] = chosen_i
-        state["hold_until"] = 0.0
+        L = int(np.count_nonzero(mask_0_255[:, 0:x1])) / max(1, L_pixels)
+        C = int(np.count_nonzero(mask_0_255[:, x1:x2])) / max(1, C_pixels)
+        R = int(np.count_nonzero(mask_0_255[:, x2:w])) / max(1, R_pixels)
+        return L, C, R
+
+    def analyze(self, frame_bgr):
+        """
+        Returns dict with:
+          best_zone, turn_bias, confidence,
+          floor_fracs, edge_fracs, open_scores,
+          roi/patch geometry, held_zone, hold_remaining_ms, status, frame_id
+        """
+        now_ms = int(time.time() * 1000)
+        self._frame_id += 1
+
+        h, w = frame_bgr.shape[:2]
+        y0, y1, x1, x2 = self._roi_params(h, w)
+        px0, py0, pw, ph = self._patch_rect(h, w, y0)
+
+        roi_bgr = frame_bgr[y0:h, 0:w]
+
+        # ---- Floor likeness (Lab a/b) ----
+        roi_lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
+        patch_bgr = frame_bgr[py0:py0 + ph, px0:px0 + pw]
+        patch_lab = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2LAB)
+
+        patch_ab = patch_lab[:, :, 1:3].reshape(-1, 2).astype(np.float32)
+        mean_ab = patch_ab.mean(axis=0)
+
+        roi_ab = roi_lab[:, :, 1:3].astype(np.float32)
+        diff = roi_ab - mean_ab
+        dist = np.sqrt(diff[:, :, 0] ** 2 + diff[:, :, 1] ** 2)
+
+        ab_thresh = max(5.0, float(self.ab_thresh))
+        floor_mask = (dist <= ab_thresh).astype(np.uint8) * 255
+
+        floor_L, floor_C, floor_R = self._zone_fracs(floor_mask, x1, x2, w)
+
+        # ---- Edge penalty ----
+        roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(roi_gray, self.edge1, self.edge2)
+        edge_L, edge_C, edge_R = self._zone_fracs(edges, x1, x2, w)
+
+        # ---- Fuse ----
+        k = max(0.0, float(self.k_edge))
+        open_L = floor_L - k * edge_L
+        open_C = floor_C - k * edge_C
+        open_R = floor_R - k * edge_R
+
+        open_scores = [open_L, open_C, open_R]
+        labels = ["L", "C", "R"]
+        best_i = int(np.argmax(open_scores))
+        proposed_zone = labels[best_i]
+
+        # Confidence = separation between best and runner-up (clamped)
+        s = sorted(open_scores, reverse=True)
+        best = s[0]
+        second = s[1]
+        confidence = (best - second) / max(abs(best), 1e-6)
+        confidence = clamp(confidence, 0.0, 1.0)
+
+        status = "ok"
+        if best < self.open_min:
+            # Usually means: floor-likeness is weak everywhere (camera blocked / weird scene)
+            status = "blocked"
+            confidence = 0.0
+
+        chosen_zone, held = self.hold.update(now_ms, proposed_zone, open_scores, confidence)
+
+        # Bias
+        if self.bias_mode == "continuous":
+            # gentle continuous bias using L vs R score difference
+            denom = max(1e-6, abs(open_L) + abs(open_R))
+            turn_bias = clamp((open_R - open_L) / denom, -1.0, 1.0)
+        else:
+            turn_bias = {"L": -1.0, "C": 0.0, "R": 1.0}[chosen_zone]
+
+        hold_remaining_ms = max(0, self.hold.hold_until_ms - now_ms) if held else 0
+
         return {
-            "best_zone": out_best,
-            "turn_bias": out_bias,
-            "confidence": out_conf,
-            "mode": mode,
-            "open_L": open_scores[0], "open_C": open_scores[1], "open_R": open_scores[2],
-            "raw_best": metrics["raw_best"],
-            "raw_conf": raw_conf,
+            "frame_id": self._frame_id,
+            "best_zone": chosen_zone,
+            "proposed_zone": proposed_zone,
+            "turn_bias": float(turn_bias),
+            "confidence": float(confidence),
+            "status": status,
+
+            "floor_L": float(floor_L),
+            "floor_C": float(floor_C),
+            "floor_R": float(floor_R),
+
+            "edge_L": float(edge_L),
+            "edge_C": float(edge_C),
+            "edge_R": float(edge_R),
+
+            "open_L": float(open_L),
+            "open_C": float(open_C),
+            "open_R": float(open_R),
+
+            "roi_y0": int(y0),
+            "roi_frac": float(self.roi_frac),
+            "x1": int(x1),
+            "x2": int(x2),
+
+            "patch_x0": int(px0),
+            "patch_y0": int(py0),
+            "patch_w": int(pw),
+            "patch_h": int(ph),
+            "patch_w_frac": float(self.patch_w_frac),
+            "patch_h_frac": float(self.patch_h_frac),
+
+            "ab_thresh": float(self.ab_thresh),
+            "edge1": int(self.edge1),
+            "edge2": int(self.edge2),
+            "k_edge": float(self.k_edge),
+            "open_min": float(self.open_min),
+
+            "held_zone": self.hold.held_zone if self.hold.held_zone else "",
+            "hold_remaining_ms": int(hold_remaining_ms),
         }
-
-    # Deadband: if confidence is low, don't steer from vision
-    if raw_conf < conf_deadband:
-        mode = "deadband"
-        chosen_i = 1  # center
-        state["chosen_i"] = chosen_i
-        state["hold_until"] = 0.0
-        return {
-            "best_zone": "C",
-            "turn_bias": 0.0,
-            "confidence": raw_conf,
-            "mode": mode,
-            "open_L": open_scores[0], "open_C": open_scores[1], "open_R": open_scores[2],
-            "raw_best": metrics["raw_best"],
-            "raw_conf": raw_conf,
-        }
-
-    # Hold: commit briefly to reduce thrash
-    if now < float(state["hold_until"]):
-        mode = "hold"
-        out_best = LABELS[chosen_i]
-        return {
-            "best_zone": out_best,
-            "turn_bias": BIASES[chosen_i],
-            "confidence": raw_conf,
-            "mode": mode,
-            "open_L": open_scores[0], "open_C": open_scores[1], "open_R": open_scores[2],
-            "raw_best": metrics["raw_best"],
-            "raw_conf": raw_conf,
-        }
-
-    # Hysteresis: switching directions requires stronger confidence
-    if raw_best_i != chosen_i and raw_conf < conf_switch:
-        mode = "hysteresis"
-        state["hold_until"] = now + hold_s
-        out_best = LABELS[chosen_i]
-        return {
-            "best_zone": out_best,
-            "turn_bias": BIASES[chosen_i],
-            "confidence": raw_conf,
-            "mode": mode,
-            "open_L": open_scores[0], "open_C": open_scores[1], "open_R": open_scores[2],
-            "raw_best": metrics["raw_best"],
-            "raw_conf": raw_conf,
-        }
-
-    # Accept raw choice
-    mode = "choose"
-    chosen_i = raw_best_i
-    state["chosen_i"] = chosen_i
-    state["hold_until"] = now + hold_s
-
-    return {
-        "best_zone": LABELS[chosen_i],
-        "turn_bias": BIASES[chosen_i],
-        "confidence": raw_conf,
-        "mode": mode,
-        "open_L": open_scores[0], "open_C": open_scores[1], "open_R": open_scores[2],
-        "raw_best": metrics["raw_best"],
-        "raw_conf": raw_conf,
-    }
