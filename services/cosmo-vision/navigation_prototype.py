@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
 """
-navigation_prototype.py (v2)
+navigation_prototype.py (v2.1)
 
-rpicam-vid MJPEG -> Python:
-- Extract latest frame
-- Run nav_decision_v2 decision (floor-likeness - k*edge)
-- Overlay ROI/zones/patch + telemetry
-- Serve MJPEG preview over HTTP
-- Log per-decision-frame CSV
-- (Optional) Send DRV,<throttle>,<turn> over UART to ESP32 with keepalive
+MJPEG -> decision -> overlay -> HTTP stream
++ CSV log on decision frames
++ Optional UART DRV keepalive to ESP32 (ESP32 owns sonar braking)
 
 Endpoints:
   - /             simple HTML page
@@ -30,7 +26,7 @@ import cv2
 import numpy as np
 
 from nav_decision_v2 import NavDecisionV2, NavHold
-
+from nav_controller_v1 import NavControllerV1
 
 JPEG_SOI = b"\xff\xd8"
 JPEG_EOI = b"\xff\xd9"
@@ -46,17 +42,20 @@ class LatestFrame:
         self._jpeg = None
         self._seq = 0
         self._last_metrics = None
+        self._last_ctrl = None
 
-    def set(self, jpeg_bytes, metrics=None):
+    def set(self, jpeg_bytes, metrics=None, ctrl=None):
         with self._lock:
             self._jpeg = jpeg_bytes
             self._seq += 1
             if metrics is not None:
                 self._last_metrics = metrics
+            if ctrl is not None:
+                self._last_ctrl = ctrl
 
     def get(self):
         with self._lock:
-            return self._jpeg, self._seq, self._last_metrics
+            return self._jpeg, self._seq, self._last_metrics, self._last_ctrl
 
 
 class LatestCmd:
@@ -97,94 +96,99 @@ def ensure_csv(csv_path, mode, fieldnames):
         f.flush()
         return f, w
 
-    # append
     f = open(csv_path, "a", newline="")
     w = csv.DictWriter(f, fieldnames=fieldnames)
     return f, w
 
 
-def draw_overlay(frame, metrics, jpeg_quality):
-    # If no metrics yet, just return original frame re-encoded
-    if not metrics:
-        ok, out = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
-        return out.tobytes() if ok else None
-
+def draw_overlay(frame, metrics, ctrl_info, jpeg_quality):
     h, w = frame.shape[:2]
-    y0 = metrics["roi_y0"]
-    x1 = metrics["x1"]
-    x2 = metrics["x2"]
 
-    # ROI + zone dividers
-    cv2.rectangle(frame, (0, y0), (w - 1, h - 1), (0, 255, 255), 2)
-    cv2.line(frame, (x1, y0), (x1, h - 1), (0, 255, 255), 2)
-    cv2.line(frame, (x2, y0), (x2, h - 1), (0, 255, 255), 2)
+    if metrics:
+        y0 = metrics["roi_y0"]
+        x1 = metrics["x1"]
+        x2 = metrics["x2"]
 
-    # Floor patch box
-    px0 = metrics["patch_x0"]
-    py0 = metrics["patch_y0"]
-    pw = metrics["patch_w"]
-    ph = metrics["patch_h"]
-    cv2.rectangle(frame, (px0, py0), (px0 + pw - 1, py0 + ph - 1), (255, 0, 0), 2)
+        # ROI + zone dividers
+        cv2.rectangle(frame, (0, y0), (w - 1, h - 1), (0, 255, 255), 2)
+        cv2.line(frame, (x1, y0), (x1, h - 1), (0, 255, 255), 2)
+        cv2.line(frame, (x2, y0), (x2, h - 1), (0, 255, 255), 2)
 
-    # Highlight chosen zone inside ROI
-    best = metrics["best_zone"]
-    if best == "L":
-        xa, xb = 0, x1
-    elif best == "C":
-        xa, xb = x1, x2
-    else:
-        xa, xb = x2, w
+        # Floor patch box
+        px0 = metrics["patch_x0"]
+        py0 = metrics["patch_y0"]
+        pw = metrics["patch_w"]
+        ph = metrics["patch_h"]
+        cv2.rectangle(frame, (px0, py0), (px0 + pw - 1, py0 + ph - 1), (255, 0, 0), 2)
 
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (xa, y0), (xb - 1, h - 1), (0, 255, 255), -1)
-    cv2.addWeighted(overlay, 0.20, frame, 0.80, 0, dst=frame)
+        # Highlight chosen zone
+        best = metrics["best_zone"]
+        if best == "L":
+            xa, xb = 0, x1
+        elif best == "C":
+            xa, xb = x1, x2
+        else:
+            xa, xb = x2, w
 
-    # Telemetry text
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (xa, y0), (xb - 1, h - 1), (0, 255, 255), -1)
+        cv2.addWeighted(overlay, 0.20, frame, 0.80, 0, dst=frame)
+
+    # Text
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale = 0.45
     thick = 2
-    y_text = max(22, y0 + 24)
 
-    floor = (metrics["floor_L"], metrics["floor_C"], metrics["floor_R"])
-    edge = (metrics["edge_L"], metrics["edge_C"], metrics["edge_R"])
-    open_ = (metrics["open_L"], metrics["open_C"], metrics["open_R"])
+    y_text = 22 if not metrics else max(22, metrics["roi_y0"] + 24)
 
-    line1 = f"BEST:{best} bias:{metrics['turn_bias']:+.1f} conf:{metrics['confidence']:.2f} status:{metrics['status']}"
-    line2 = f"FLOOR  L:{floor[0]:.2f} C:{floor[1]:.2f} R:{floor[2]:.2f}  (ab<{metrics['ab_thresh']:.0f})"
-    line3 = f"EDGE   L:{edge[0]:.3f} C:{edge[1]:.3f} R:{edge[2]:.3f}  (k={metrics['k_edge']:.2f})"
-    line4 = f"OPEN   L:{open_[0]:.2f} C:{open_[1]:.2f} R:{open_[2]:.2f}  hold:{metrics['hold_remaining_ms']}ms"
+    mode = ctrl_info["mode"] if ctrl_info else "n/a"
+    reason = ctrl_info["reason"] if ctrl_info else "n/a"
+    cmd_t = ctrl_info["cmd_t"] if ctrl_info else 0.0
+    cmd_r = ctrl_info["cmd_r"] if ctrl_info else 0.0
+
+    if metrics:
+        line1 = (
+            f"MODE:{mode}  cmd t={cmd_t:+.2f} r={cmd_r:+.2f}  "
+            f"BEST:{metrics['best_zone']} conf:{metrics['confidence']:.2f} "
+            f"best_open:{metrics['best_open']:.2f} status:{metrics['status']} ({reason})"
+        )
+        line2 = (
+            f"OPEN   L:{metrics['open_L']:.2f} C:{metrics['open_C']:.2f} R:{metrics['open_R']:.2f} "
+            f"spread:{metrics['open_spread']:.3f}  hold:{metrics['hold_remaining_ms']}ms"
+        )
+        line3 = (
+            f"FLOOR  L:{metrics['floor_L']:.2f} C:{metrics['floor_C']:.2f} R:{metrics['floor_R']:.2f} "
+            f"(ab<{metrics['ab_thresh']:.0f})"
+        )
+        line4 = (
+            f"EDGE   L:{metrics['edge_L']:.3f} C:{metrics['edge_C']:.3f} R:{metrics['edge_R']:.3f} "
+            f"all:{metrics['edge_all']:.3f} (k={metrics['k_edge']:.2f})"
+        )
+    else:
+        line1 = f"MODE:{mode} cmd t={cmd_t:+.2f} r={cmd_r:+.2f} ({reason})"
+        line2 = "waiting for first decision..."
+        line3 = ""
+        line4 = ""
 
     cv2.putText(frame, line1, (10, y_text), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
     cv2.putText(frame, line2, (10, y_text + 18), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
-    cv2.putText(frame, line3, (10, y_text + 36), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
-    cv2.putText(frame, line4, (10, y_text + 54), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
+    if line3:
+        cv2.putText(frame, line3, (10, y_text + 36), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
+    if line4:
+        cv2.putText(frame, line4, (10, y_text + 54), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
 
     ok, out = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
     return out.tobytes() if ok else None
 
 
-def decision_to_drive(metrics, base_fwd, turn_gain, conf_drive_min):
-    # Stop if blocked/low confidence
-    if not metrics or metrics["status"] != "ok" or metrics["confidence"] < conf_drive_min:
-        return 0.0, 0.0
-
-    t = float(base_fwd)
-    r = float(turn_gain) * float(metrics["turn_bias"])
-    r = clamp(r, -1.0, 1.0)
-    return t, r
-
-
 def start_uart_threads(args, latest_cmd, stop):
     if not args.uart_enable:
-        return None, None
+        return None, None, None
 
     import serial
-
     ser = serial.Serial(args.uart_port, args.uart_baud, timeout=0.05, write_timeout=0.2)
 
     def drain_loop():
-        # ESP is currently echoing bytes. If we never read, RX buffers can eventually fill.
-        # This just discards anything coming back.
         while not stop.is_set():
             try:
                 _ = ser.read(512)
@@ -202,7 +206,7 @@ def start_uart_threads(args, latest_cmd, stop):
                 break
             time.sleep(period)
 
-        # try to stop on exit
+        # stop on exit
         try:
             ser.write(b"STOP\n")
         except Exception:
@@ -216,10 +220,10 @@ def start_uart_threads(args, latest_cmd, stop):
     t_send = threading.Thread(target=send_loop, name="uart_send", daemon=True)
     t_drain.start()
     t_send.start()
-    return t_drain, t_send
+    return ser, t_drain, t_send
 
 
-def start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, csv_writer, csv_file):
+def start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, controller, csv_writer, csv_file):
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -233,6 +237,7 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, csv_wr
         buffer = bytearray()
 
         last_metrics = None
+        last_ctrl = {"mode": "drive", "reason": "init", "cmd_t": 0.0, "cmd_r": 0.0}
         frame_count = 0
 
         while not stop.is_set():
@@ -256,43 +261,42 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, csv_wr
 
                 jpeg = bytes(buffer[start:end + 2])
                 del buffer[:end + 2]
-
                 frame_count += 1
 
-                # Decode for overlay + decision
                 arr = np.frombuffer(jpeg, dtype=np.uint8)
                 frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                 if frame is None:
-                    latest.set(jpeg, last_metrics)
+                    latest.set(jpeg, last_metrics, last_ctrl)
                     continue
 
-                # Run decision only every N frames (reduces CPU + logging rate)
+                new_metrics = None
                 if args.decimate <= 1 or (frame_count % args.decimate) == 0:
-                    metrics = decider.analyze(frame)
+                    new_metrics = decider.analyze(frame)
+                    last_metrics = new_metrics
 
-                    # Add run-level fields for CSV
-                    metrics_row = dict(metrics)
-                    metrics_row["ts"] = time.time()
-                    metrics_row["frame_count"] = frame_count
-                    metrics_row["decimate"] = args.decimate
+                # controller runs every frame using latest metrics (important for escape timing)
+                t_cmd, r_cmd, ctrl_info = controller.update(last_metrics)
+                latest_cmd.set(t_cmd, r_cmd)
+                last_ctrl = ctrl_info
 
-                    csv_writer.writerow(metrics_row)
+                # Log decision frames only
+                if new_metrics is not None:
+                    row = dict(new_metrics)
+                    row["ts"] = time.time()
+                    row["frame_count"] = frame_count
+                    row["decimate"] = args.decimate
+                    row["cmd_t"] = float(t_cmd)
+                    row["cmd_r"] = float(r_cmd)
+                    row["mode"] = ctrl_info["mode"]
+                    row["reason"] = ctrl_info["reason"]
+                    row["blocked_streak"] = ctrl_info["blocked_streak"]
+                    row["escape_dir"] = ctrl_info["escape_dir"]
+
+                    csv_writer.writerow(row)
                     csv_file.flush()
 
-                    last_metrics = metrics
-
-                    # Update motor command (optional)
-                    t, r = decision_to_drive(
-                        metrics,
-                        base_fwd=args.base_fwd,
-                        turn_gain=args.turn_gain,
-                        conf_drive_min=args.conf_drive_min,
-                    )
-                    latest_cmd.set(t, r)
-
-                # Overlay uses latest decision (even on non-decision frames)
-                out_jpeg = draw_overlay(frame, last_metrics, jpeg_quality=args.jpeg_quality)
-                latest.set(out_jpeg if out_jpeg else jpeg, last_metrics)
+                out_jpeg = draw_overlay(frame, last_metrics, last_ctrl, jpeg_quality=args.jpeg_quality)
+                latest.set(out_jpeg if out_jpeg else jpeg, last_metrics, last_ctrl)
 
         stop.set()
 
@@ -307,7 +311,7 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
 
 def make_handler(latest, stop):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "NavPreview/2.0"
+        server_version = "NavPreview/2.1"
 
         def do_GET(self):
             if self.path in ("/", "/index.html"):
@@ -325,7 +329,7 @@ def make_handler(latest, stop):
         def _serve_index(self):
             body = (
                 b"<html><body>"
-                b"<h3>Nav Preview (v2)</h3>"
+                b"<h3>Nav Preview (v2.1)</h3>"
                 b"<p><a href='/stream.mjpg'>/stream.mjpg</a></p>"
                 b"<p><a href='/snapshot.jpg'>/snapshot.jpg</a></p>"
                 b"<img src='/stream.mjpg' />"
@@ -338,7 +342,7 @@ def make_handler(latest, stop):
             self.wfile.write(body)
 
         def _serve_snapshot(self):
-            jpeg, _, _ = latest.get()
+            jpeg, _, _, _ = latest.get()
             if not jpeg:
                 self.send_response(503)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -362,7 +366,7 @@ def make_handler(latest, stop):
             last_seq = -1
             try:
                 while not stop.is_set():
-                    jpeg, seq, _ = latest.get()
+                    jpeg, seq, _, _ = latest.get()
                     if not jpeg or seq == last_seq:
                         time.sleep(0.01)
                         continue
@@ -388,7 +392,7 @@ def main():
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
-    ap.add_argument("--fps", type=int, default=15)  # 15 is usually plenty and cheaper than 30
+    ap.add_argument("--fps", type=int, default=15)
 
     # Decision params
     ap.add_argument("--roi-frac", type=float, default=0.55)
@@ -408,7 +412,7 @@ def main():
     ap.add_argument("--conf-drop", type=float, default=0.02)
 
     # Performance
-    ap.add_argument("--decimate", type=int, default=2, help="Run decision every N frames (1=every frame)")
+    ap.add_argument("--decimate", type=int, default=2)
 
     # Overlay quality
     ap.add_argument("--jpeg-quality", type=int, default=80)
@@ -417,42 +421,55 @@ def main():
     ap.add_argument("--csv", default="/home/cosmo/cosmo/services/cosmo-vision/nav_logs/nav_frames.csv")
     ap.add_argument("--csv-mode", default="append", choices=["append", "overwrite"])
 
-    # UART to ESP32 (optional)
-    ap.add_argument("--uart-enable", action="store_true", help="Send DRV commands to ESP32 over UART")
+    # UART to ESP32
+    ap.add_argument("--uart-enable", action="store_true")
     ap.add_argument("--uart-port", default="/dev/serial0")
     ap.add_argument("--uart-baud", type=int, default=115200)
     ap.add_argument("--uart-hz", type=float, default=10.0)
 
-    # Drive mapping
-    ap.add_argument("--base-fwd", type=float, default=0.14, help="Forward throttle when confident")
-    ap.add_argument("--turn-gain", type=float, default=0.60, help="Multiply turn_bias by this to get turn command")
-    ap.add_argument("--conf-drive-min", type=float, default=0.06, help="Below this confidence, send STOP")
-    ap.add_argument("--run-seconds", type=float, default=0.0,
-                help="If >0, exit after this many seconds (0 = run until Ctrl+C)")
+    # Controller / drive mapping
+    ap.add_argument("--base-fwd", type=float, default=0.14)
+    ap.add_argument("--turn-gain", type=float, default=0.60)
+    ap.add_argument("--conf-turn-min", type=float, default=0.10)
+    ap.add_argument("--forward-open-min", type=float, default=0.20)
+    ap.add_argument("--blocked-streak-n", type=int, default=3)
 
+    # Escape
+    ap.add_argument("--escape-enable", action="store_true")
+    ap.add_argument("--escape-back-t", type=float, default=-0.16)
+    ap.add_argument("--escape-back-s", type=float, default=0.35)
+    ap.add_argument("--escape-turn", type=float, default=0.55)
+    ap.add_argument("--escape-turn-s", type=float, default=0.45)
+    ap.add_argument("--escape-turn-dir", default="auto", choices=["auto", "left", "right"])
+
+    ap.add_argument("--run-seconds", type=float, default=0.0,
+                    help="If >0, exit after this many seconds (0 = run until Ctrl+C)")
 
     args = ap.parse_args()
 
     deadline = (time.time() + args.run_seconds) if args.run_seconds and args.run_seconds > 0 else None
 
-
     latest = LatestFrame()
     latest_cmd = LatestCmd()
     stop = threading.Event()
 
-    # CSV
+    # CSV columns
     fieldnames = [
         "ts", "frame_count", "decimate",
         "frame_id",
         "best_zone", "proposed_zone", "turn_bias", "confidence", "status",
+        "best_open", "second_open", "open_spread",
         "floor_L", "floor_C", "floor_R",
-        "edge_L", "edge_C", "edge_R",
+        "edge_L", "edge_C", "edge_R", "edge_all",
         "open_L", "open_C", "open_R",
         "roi_y0", "roi_frac", "x1", "x2",
         "patch_x0", "patch_y0", "patch_w", "patch_h",
         "patch_w_frac", "patch_h_frac",
         "ab_thresh", "edge1", "edge2", "k_edge", "open_min",
         "held_zone", "hold_remaining_ms",
+
+        # controller outputs
+        "cmd_t", "cmd_r", "mode", "reason", "blocked_streak", "escape_dir",
     ]
     csv_file, csv_writer = ensure_csv(args.csv, args.csv_mode, fieldnames)
 
@@ -476,12 +493,27 @@ def main():
         hold=hold,
     )
 
+    # Controller
+    controller = NavControllerV1(
+        base_fwd=args.base_fwd,
+        turn_gain=args.turn_gain,
+        conf_turn_min=args.conf_turn_min,
+        forward_open_min=args.forward_open_min,
+        blocked_streak_n=args.blocked_streak_n,
+        escape_enable=args.escape_enable,
+        escape_back_t=args.escape_back_t,
+        escape_back_s=args.escape_back_s,
+        escape_turn=args.escape_turn,
+        escape_turn_s=args.escape_turn_s,
+        escape_turn_dir=args.escape_turn_dir,
+    )
+
     # UART threads (optional)
     start_uart_threads(args, latest_cmd, stop)
 
-    # Camera process + reader
+    # Camera + reader thread
     cmd = build_rpicam_cmd(args)
-    proc = start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, csv_writer, csv_file)
+    proc = start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, controller, csv_writer, csv_file)
 
     def shutdown(*_ignored):
         stop.set()
@@ -496,7 +528,9 @@ def main():
     print(f"[nav] CSV: {args.csv} (mode={args.csv_mode})")
     if args.uart_enable:
         print(f"[nav] UART enabled: {args.uart_port} @ {args.uart_baud} (keepalive {args.uart_hz}Hz)")
-        print("[nav] WARNING: motors will move if confidence is high. Keep it lifted or be ready to kill.")
+        print("[nav] WARNING: motors may move. Keep it lifted or be ready to kill.")
+    if args.escape_enable:
+        print("[nav] Escape enabled: blocked => back + turn (short & gentle)")
 
     try:
         while not stop.is_set():
@@ -505,16 +539,11 @@ def main():
                 break
             server.handle_request()
 
-    except KeyboardInterrupt:
-        stop.set()
     finally:
         stop.set()
-        try:
-            server.server_close()
-        except Exception:
-            pass
 
-        # Stop motors if we were controlling them
+        # try to stop motors
+        latest_cmd.set(0.0, 0.0)
         if args.uart_enable:
             try:
                 import serial
@@ -524,7 +553,12 @@ def main():
             except Exception:
                 pass
 
-        # Stop rpicam-vid group
+        try:
+            server.server_close()
+        except Exception:
+            pass
+
+        # stop rpicam-vid group
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
