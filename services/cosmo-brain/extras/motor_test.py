@@ -18,6 +18,7 @@ import time
 
 import serial
 
+
 KEEPALIVE_S = 0.12  # resend rate while moving (must be < FAILSAFE_MS/1000)
 
 
