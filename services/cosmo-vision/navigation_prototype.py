@@ -282,6 +282,9 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, contro
                 # Log decision frames only
                 if new_metrics is not None:
                     row = dict(new_metrics)
+                    print(f"[nav] status={row['status']} best_open={row['best_open']:.2f} conf={row['confidence']:.2f} "
+                    f"cmd=({row['cmd_t']:+.2f},{row['cmd_r']:+.2f}) mode={row['mode']} reason={row['reason']}")
+
                     row["ts"] = time.time()
                     row["frame_count"] = frame_count
                     row["decimate"] = args.decimate
