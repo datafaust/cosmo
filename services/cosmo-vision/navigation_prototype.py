@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-navigation_prototype.py (v2.1)
+navigation_prototype.py (v2.2)
 
 MJPEG -> decision -> overlay -> HTTP stream
 + CSV log on decision frames
 + Optional UART DRV keepalive to ESP32 (ESP32 owns sonar braking)
++ NEW: optional UART telemetry parsing (STAT lines) to trigger escape on sonar braking
 
 Endpoints:
   - /             simple HTML page
@@ -43,8 +44,9 @@ class LatestFrame:
         self._seq = 0
         self._last_metrics = None
         self._last_ctrl = None
+        self._last_sonar = None
 
-    def set(self, jpeg_bytes, metrics=None, ctrl=None):
+    def set(self, jpeg_bytes, metrics=None, ctrl=None, sonar=None):
         with self._lock:
             self._jpeg = jpeg_bytes
             self._seq += 1
@@ -52,10 +54,12 @@ class LatestFrame:
                 self._last_metrics = metrics
             if ctrl is not None:
                 self._last_ctrl = ctrl
+            if sonar is not None:
+                self._last_sonar = sonar
 
     def get(self):
         with self._lock:
-            return self._jpeg, self._seq, self._last_metrics, self._last_ctrl
+            return self._jpeg, self._seq, self._last_metrics, self._last_ctrl, self._last_sonar
 
 
 class LatestCmd:
@@ -72,6 +76,32 @@ class LatestCmd:
     def get(self):
         with self._lock:
             return float(self.throttle), float(self.turn)
+
+
+class LatestSonar:
+    """
+    Updated by UART telemetry lines from ESP32:
+      STAT,<brake_int>,<cm_float>
+    """
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.brake = False
+        self.cm = None
+        self.ts = 0.0  # monotonic timestamp of last update
+
+    def update(self, brake, cm):
+        with self._lock:
+            self.brake = bool(brake)
+            self.cm = None if cm is None else float(cm)
+            self.ts = time.monotonic()
+
+    def snapshot(self):
+        with self._lock:
+            ts = self.ts
+            brake = bool(self.brake)
+            cm = self.cm
+        age_s = (time.monotonic() - ts) if ts else 9999.0
+        return {"brake": brake, "cm": cm, "age_s": float(age_s)}
 
 
 def build_rpicam_cmd(args):
@@ -101,7 +131,7 @@ def ensure_csv(csv_path, mode, fieldnames):
     return f, w
 
 
-def draw_overlay(frame, metrics, ctrl_info, jpeg_quality):
+def draw_overlay(frame, metrics, ctrl_info, sonar_info, jpeg_quality):
     h, w = frame.shape[:2]
 
     if metrics:
@@ -146,6 +176,16 @@ def draw_overlay(frame, metrics, ctrl_info, jpeg_quality):
     cmd_t = ctrl_info["cmd_t"] if ctrl_info else 0.0
     cmd_r = ctrl_info["cmd_r"] if ctrl_info else 0.0
 
+    s_brake = False
+    s_cm = None
+    if isinstance(sonar_info, dict):
+        s_brake = bool(sonar_info.get("brake", False))
+        s_cm = sonar_info.get("cm", None)
+
+    sonar_txt = f"SONAR brake:{1 if s_brake else 0}"
+    if s_cm is not None:
+        sonar_txt += f" cm:{s_cm:.1f}"
+
     if metrics:
         line1 = (
             f"MODE:{mode}  cmd t={cmd_t:+.2f} r={cmd_r:+.2f}  "
@@ -164,11 +204,13 @@ def draw_overlay(frame, metrics, ctrl_info, jpeg_quality):
             f"EDGE   L:{metrics['edge_L']:.3f} C:{metrics['edge_C']:.3f} R:{metrics['edge_R']:.3f} "
             f"all:{metrics['edge_all']:.3f} (k={metrics['k_edge']:.2f})"
         )
+        line5 = sonar_txt
     else:
         line1 = f"MODE:{mode} cmd t={cmd_t:+.2f} r={cmd_r:+.2f} ({reason})"
         line2 = "waiting for first decision..."
         line3 = ""
         line4 = ""
+        line5 = sonar_txt
 
     cv2.putText(frame, line1, (10, y_text), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
     cv2.putText(frame, line2, (10, y_text + 18), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
@@ -176,25 +218,69 @@ def draw_overlay(frame, metrics, ctrl_info, jpeg_quality):
         cv2.putText(frame, line3, (10, y_text + 36), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
     if line4:
         cv2.putText(frame, line4, (10, y_text + 54), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
+    if line5:
+        cv2.putText(frame, line5, (10, y_text + 72), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
 
     ok, out = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
     return out.tobytes() if ok else None
 
 
-def start_uart_threads(args, latest_cmd, stop):
+def start_uart_threads(args, latest_cmd, latest_sonar, stop):
     if not args.uart_enable:
         return None, None, None
 
     import serial
     ser = serial.Serial(args.uart_port, args.uart_baud, timeout=0.05, write_timeout=0.2)
 
-    def drain_loop():
+    def rx_loop():
+        """
+        Read from ESP32. It may include:
+          - OK/ERR acks
+          - READY
+          - STAT,<brake>,<cm>  (NEW)
+        We only act on STAT lines; everything else is ignored.
+        """
+        buf = bytearray()
         while not stop.is_set():
             try:
-                _ = ser.read(512)
+                chunk = ser.read(256)
             except Exception:
                 break
-            time.sleep(0.01)
+
+            if chunk:
+                buf.extend(chunk)
+                if len(buf) > 8192:
+                    buf = buf[-2048:]
+
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl == -1:
+                        break
+                    line = bytes(buf[:nl + 1])
+                    del buf[:nl + 1]
+
+                    try:
+                        s = line.decode("ascii", errors="ignore").strip()
+                    except Exception:
+                        continue
+                    if not s:
+                        continue
+
+                    # Expect: STAT,<brake_int>,<cm_float>
+                    if s.startswith("STAT"):
+                        parts = [p.strip() for p in s.split(",")]
+                        if len(parts) >= 2:
+                            brake = False
+                            cm = None
+                            try:
+                                brake = bool(int(parts[1]))
+                                if len(parts) >= 3 and parts[2] != "":
+                                    cm = float(parts[2])
+                            except Exception:
+                                continue
+                            latest_sonar.update(brake=brake, cm=cm)
+
+            time.sleep(0.005)
 
     def send_loop():
         period = 1.0 / max(1.0, float(args.uart_hz))
@@ -206,7 +292,6 @@ def start_uart_threads(args, latest_cmd, stop):
                 break
             time.sleep(period)
 
-        # stop on exit
         try:
             ser.write(b"STOP\n")
         except Exception:
@@ -216,14 +301,14 @@ def start_uart_threads(args, latest_cmd, stop):
         except Exception:
             pass
 
-    t_drain = threading.Thread(target=drain_loop, name="uart_drain", daemon=True)
+    t_rx = threading.Thread(target=rx_loop, name="uart_rx", daemon=True)
     t_send = threading.Thread(target=send_loop, name="uart_send", daemon=True)
-    t_drain.start()
+    t_rx.start()
     t_send.start()
-    return ser, t_drain, t_send
+    return ser, t_rx, t_send
 
 
-def start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, controller, csv_writer, csv_file):
+def start_rpicam_and_reader(cmd, latest, latest_cmd, latest_sonar, stop, args, decider, controller, csv_writer, csv_file):
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -265,8 +350,10 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, contro
 
                 arr = np.frombuffer(jpeg, dtype=np.uint8)
                 frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                sonar_info = latest_sonar.snapshot()
+
                 if frame is None:
-                    latest.set(jpeg, last_metrics, last_ctrl)
+                    latest.set(jpeg, last_metrics, last_ctrl, sonar=sonar_info)
                     continue
 
                 new_metrics = None
@@ -274,12 +361,11 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, contro
                     new_metrics = decider.analyze(frame)
                     last_metrics = new_metrics
 
-                # controller runs every frame using latest metrics (important for escape timing)
-                t_cmd, r_cmd, ctrl_info = controller.update(last_metrics)
+                # controller runs every frame using latest metrics (escape timing)
+                t_cmd, r_cmd, ctrl_info = controller.update(last_metrics, sonar=sonar_info)
                 latest_cmd.set(t_cmd, r_cmd)
                 last_ctrl = ctrl_info
 
-                # Log decision frames only
                 if new_metrics is not None:
                     row = dict(new_metrics)
                     row["ts"] = time.time()
@@ -292,11 +378,16 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, contro
                     row["blocked_streak"] = ctrl_info["blocked_streak"]
                     row["escape_dir"] = ctrl_info["escape_dir"]
 
+                    # NEW sonar fields
+                    row["sonar_brake"] = int(bool(sonar_info.get("brake", False)))
+                    row["sonar_cm"] = "" if sonar_info.get("cm", None) is None else float(sonar_info["cm"])
+                    row["sonar_age_ms"] = int(float(sonar_info.get("age_s", 9999.0)) * 1000)
+
                     csv_writer.writerow(row)
                     csv_file.flush()
 
-                out_jpeg = draw_overlay(frame, last_metrics, last_ctrl, jpeg_quality=args.jpeg_quality)
-                latest.set(out_jpeg if out_jpeg else jpeg, last_metrics, last_ctrl)
+                out_jpeg = draw_overlay(frame, last_metrics, last_ctrl, sonar_info, jpeg_quality=args.jpeg_quality)
+                latest.set(out_jpeg if out_jpeg else jpeg, last_metrics, last_ctrl, sonar=sonar_info)
 
         stop.set()
 
@@ -311,7 +402,7 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
 
 def make_handler(latest, stop):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "NavPreview/2.1"
+        server_version = "NavPreview/2.2"
 
         def do_GET(self):
             if self.path in ("/", "/index.html"):
@@ -329,7 +420,7 @@ def make_handler(latest, stop):
         def _serve_index(self):
             body = (
                 b"<html><body>"
-                b"<h3>Nav Preview (v2.1)</h3>"
+                b"<h3>Nav Preview (v2.2)</h3>"
                 b"<p><a href='/stream.mjpg'>/stream.mjpg</a></p>"
                 b"<p><a href='/snapshot.jpg'>/snapshot.jpg</a></p>"
                 b"<img src='/stream.mjpg' />"
@@ -342,7 +433,7 @@ def make_handler(latest, stop):
             self.wfile.write(body)
 
         def _serve_snapshot(self):
-            jpeg, _, _, _ = latest.get()
+            jpeg, _, _, _, _ = latest.get()
             if not jpeg:
                 self.send_response(503)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -366,7 +457,7 @@ def make_handler(latest, stop):
             last_seq = -1
             try:
                 while not stop.is_set():
-                    jpeg, seq, _, _ = latest.get()
+                    jpeg, seq, _, _, _ = latest.get()
                     if not jpeg or seq == last_seq:
                         time.sleep(0.01)
                         continue
@@ -434,7 +525,7 @@ def main():
     ap.add_argument("--forward-open-min", type=float, default=0.20)
     ap.add_argument("--blocked-streak-n", type=int, default=3)
 
-    # Escape
+    # Escape (vision + optional sonar)
     ap.add_argument("--escape-enable", action="store_true")
     ap.add_argument("--escape-back-t", type=float, default=-0.16)
     ap.add_argument("--escape-back-s", type=float, default=0.35)
@@ -442,15 +533,22 @@ def main():
     ap.add_argument("--escape-turn-s", type=float, default=0.45)
     ap.add_argument("--escape-turn-dir", default="auto", choices=["auto", "left", "right"])
 
+    # NEW: escape trigger based on sonar braking telemetry
+    ap.add_argument("--sonar-escape-enable", action="store_true",
+                    help="Trigger escape when ESP32 reports sonar braking while we request forward.")
+    ap.add_argument("--sonar-escape-debounce-ms", type=int, default=250)
+    ap.add_argument("--sonar-escape-cooldown-ms", type=int, default=900)
+    ap.add_argument("--sonar-escape-stale-ms", type=int, default=700)
+
     ap.add_argument("--run-seconds", type=float, default=0.0,
                     help="If >0, exit after this many seconds (0 = run until Ctrl+C)")
 
     args = ap.parse_args()
-
     deadline = (time.time() + args.run_seconds) if args.run_seconds and args.run_seconds > 0 else None
 
     latest = LatestFrame()
     latest_cmd = LatestCmd()
+    latest_sonar = LatestSonar()
     stop = threading.Event()
 
     # CSV columns
@@ -470,10 +568,12 @@ def main():
 
         # controller outputs
         "cmd_t", "cmd_r", "mode", "reason", "blocked_streak", "escape_dir",
+
+        # NEW sonar telemetry
+        "sonar_brake", "sonar_cm", "sonar_age_ms",
     ]
     csv_file, csv_writer = ensure_csv(args.csv, args.csv_mode, fieldnames)
 
-    # Decision engine
     hold = NavHold(
         hold_ms=args.hold_ms,
         switch_margin=args.switch_margin,
@@ -493,27 +593,30 @@ def main():
         hold=hold,
     )
 
-    # Controller
     controller = NavControllerV1(
         base_fwd=args.base_fwd,
         turn_gain=args.turn_gain,
         conf_turn_min=args.conf_turn_min,
         forward_open_min=args.forward_open_min,
         blocked_streak_n=args.blocked_streak_n,
+
         escape_enable=args.escape_enable,
         escape_back_t=args.escape_back_t,
         escape_back_s=args.escape_back_s,
         escape_turn=args.escape_turn,
         escape_turn_s=args.escape_turn_s,
         escape_turn_dir=args.escape_turn_dir,
+
+        sonar_escape_enable=args.sonar_escape_enable,
+        sonar_debounce_ms=args.sonar_escape_debounce_ms,
+        sonar_cooldown_ms=args.sonar_escape_cooldown_ms,
+        sonar_stale_ms=args.sonar_escape_stale_ms,
     )
 
-    # UART threads (optional)
-    start_uart_threads(args, latest_cmd, stop)
+    start_uart_threads(args, latest_cmd, latest_sonar, stop)
 
-    # Camera + reader thread
     cmd = build_rpicam_cmd(args)
-    proc = start_rpicam_and_reader(cmd, latest, latest_cmd, stop, args, decider, controller, csv_writer, csv_file)
+    proc = start_rpicam_and_reader(cmd, latest, latest_cmd, latest_sonar, stop, args, decider, controller, csv_writer, csv_file)
 
     def shutdown(*_ignored):
         stop.set()
@@ -531,6 +634,8 @@ def main():
         print("[nav] WARNING: motors may move. Keep it lifted or be ready to kill.")
     if args.escape_enable:
         print("[nav] Escape enabled: blocked => back + turn (short & gentle)")
+        if args.sonar_escape_enable:
+            print("[nav] Sonar escape enabled: brake while forward => back + turn")
 
     try:
         while not stop.is_set():
@@ -541,9 +646,8 @@ def main():
 
     finally:
         stop.set()
-
-        # try to stop motors
         latest_cmd.set(0.0, 0.0)
+
         if args.uart_enable:
             try:
                 import serial
@@ -558,7 +662,6 @@ def main():
         except Exception:
             pass
 
-        # stop rpicam-vid group
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
