@@ -80,19 +80,32 @@ class LatestCmd:
 
 class LatestSonar:
     """
-    Updated by UART telemetry lines from ESP32:
-      STAT,<brake_int>,<cm_float>
+    Updated by UART telemetry lines from ESP32.
+
+    Supported formats:
+      1) Old/simple:
+         STAT,<brake_int>,<cm_float>
+      2) Extended positional (recommended):
+         STAT,<brake_int>,<cm_float>,<status>,<miss_int>,<close_int>
+      3) Key=val (optional future):
+         STAT,brake=1,cm=18.2,status=ok,miss=0,close=2
     """
     def __init__(self):
         self._lock = threading.Lock()
         self.brake = False
         self.cm = None
+        self.status = None
+        self.miss = None
+        self.close = None
         self.ts = 0.0  # monotonic timestamp of last update
 
-    def update(self, brake, cm):
+    def update(self, brake, cm, status=None, miss=None, close=None):
         with self._lock:
             self.brake = bool(brake)
             self.cm = None if cm is None else float(cm)
+            self.status = None if status in (None, "") else str(status)
+            self.miss = None if miss is None else int(miss)
+            self.close = None if close is None else int(close)
             self.ts = time.monotonic()
 
     def snapshot(self):
@@ -100,8 +113,20 @@ class LatestSonar:
             ts = self.ts
             brake = bool(self.brake)
             cm = self.cm
+            status = self.status
+            miss = self.miss
+            close = self.close
+
         age_s = (time.monotonic() - ts) if ts else 9999.0
-        return {"brake": brake, "cm": cm, "age_s": float(age_s)}
+        return {
+            "brake": brake,
+            "cm": cm,
+            "status": status,
+            "miss": miss,
+            "close": close,
+            "age_s": float(age_s),
+        }
+
 
 
 def build_rpicam_cmd(args):
@@ -182,9 +207,23 @@ def draw_overlay(frame, metrics, ctrl_info, sonar_info, jpeg_quality):
         s_brake = bool(sonar_info.get("brake", False))
         s_cm = sonar_info.get("cm", None)
 
+    s_status = sonar_info.get("status", None) if isinstance(sonar_info, dict) else None
+    s_miss = sonar_info.get("miss", None) if isinstance(sonar_info, dict) else None
+    s_close = sonar_info.get("close", None) if isinstance(sonar_info, dict) else None
+    s_age_ms = int(float(sonar_info.get("age_s", 9999.0)) * 1000) if isinstance(sonar_info, dict) else None
+
     sonar_txt = f"SONAR brake:{1 if s_brake else 0}"
     if s_cm is not None:
         sonar_txt += f" cm:{s_cm:.1f}"
+    if s_status:
+        sonar_txt += f" st:{s_status}"
+    if s_miss is not None:
+        sonar_txt += f" miss:{int(s_miss)}"
+    if s_close is not None:
+        sonar_txt += f" close:{int(s_close)}"
+    if s_age_ms is not None:
+        sonar_txt += f" age:{s_age_ms}ms"
+
 
     if metrics:
         line1 = (
@@ -268,17 +307,79 @@ def start_uart_threads(args, latest_cmd, latest_sonar, stop):
 
                     # Expect: STAT,<brake_int>,<cm_float>
                     if s.startswith("STAT"):
-                        parts = [p.strip() for p in s.split(",")]
-                        if len(parts) >= 2:
-                            brake = False
+                        parts = [p.strip() for p in s.split(",") if p.strip() != ""]
+                        if len(parts) < 2:
+                            continue
+
+                        # Format 3: key=val
+                        if "=" in parts[1]:
+                            kv = {}
+                            for p in parts[1:]:
+                                if "=" in p:
+                                    k, v = p.split("=", 1)
+                                    kv[k.strip()] = v.strip()
+
+                            try:
+                                brake = bool(int(kv.get("brake", "0")))
+                            except Exception:
+                                brake = False
+
                             cm = None
                             try:
-                                brake = bool(int(parts[1]))
-                                if len(parts) >= 3 and parts[2] != "":
-                                    cm = float(parts[2])
+                                if "cm" in kv:
+                                    cm = float(kv["cm"])
                             except Exception:
-                                continue
-                            latest_sonar.update(brake=brake, cm=cm)
+                                cm = None
+
+                            status = kv.get("status", None)
+
+                            miss = None
+                            close = None
+                            try:
+                                if "miss" in kv:
+                                    miss = int(kv["miss"])
+                            except Exception:
+                                miss = None
+                            try:
+                                if "close" in kv:
+                                    close = int(kv["close"])
+                            except Exception:
+                                close = None
+
+                            latest_sonar.update(brake=brake, cm=cm, status=status, miss=miss, close=close)
+                            continue
+
+                        # Format 1/2: positional
+                        try:
+                            brake = bool(int(parts[1]))
+                        except Exception:
+                            continue
+
+                        cm = None
+                        try:
+                            if len(parts) >= 3:
+                                cm = float(parts[2])
+                        except Exception:
+                            cm = None
+
+                        status = parts[3] if len(parts) >= 4 else None
+
+                        miss = None
+                        close = None
+                        try:
+                            if len(parts) >= 5:
+                                miss = int(parts[4])
+                        except Exception:
+                            miss = None
+                        try:
+                            if len(parts) >= 6:
+                                close = int(parts[5])
+                        except Exception:
+                            close = None
+
+                        latest_sonar.update(brake=brake, cm=cm, status=status, miss=miss, close=close)
+
+
 
             time.sleep(0.005)
 
