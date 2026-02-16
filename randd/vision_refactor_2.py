@@ -3,6 +3,107 @@ import mediapipe as mp
 import time
 from dataclasses import dataclass
 import logging
+import os, sys, shutil, subprocess
+import numpy as np
+
+class RpiCamVidCapture:
+    """
+    rpicam-vid -> MJPEG stdout -> decode -> OpenCV BGR frames
+    """
+    def __init__(self, width=640, height=480, fps=30):
+        cmd = [
+            "rpicam-vid",
+            "-t", "0",                 # run forever
+            "--nopreview",
+            "--codec", "mjpeg",
+            "--width", str(width),
+            "--height", str(height),
+            "--framerate", str(fps),
+            "-o", "-",                 # write to stdout
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,   # or PIPE if you want logs
+            bufsize=0,
+        )
+        self.buf = bytearray()
+
+    def read(self):
+        if self.proc.poll() is not None:
+            return False, None
+
+        # read a chunk of MJPEG stream
+        chunk = self.proc.stdout.read(4096)
+        if not chunk:
+            return False, None
+        self.buf.extend(chunk)
+
+        # find a complete JPEG frame (FFD8 ... FFD9)
+        start = self.buf.find(b"\xff\xd8")
+        end = self.buf.find(b"\xff\xd9", start + 2)
+
+        if start == -1 or end == -1:
+            return True, None  # not enough data yet
+
+        jpg = self.buf[start:end + 2]
+        del self.buf[:end + 2]
+
+        arr = np.frombuffer(jpg, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)  # BGR
+        return (frame is not None), frame
+
+    def isOpened(self):
+        return self.proc.poll() is None
+
+    def release(self):
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def open_capture(log, prefer_rpicam=None):
+    """
+    Returns an object with .read() and .release().
+    prefer_rpicam:
+      - True: force rpicam-vid
+      - False: force OpenCV
+      - None: auto
+    """
+    if prefer_rpicam is None:
+        prefer_rpicam = os.getenv("COSMO_CAPTURE", "").lower() in ("rpicam", "rpi", "1", "true")
+
+    if prefer_rpicam:
+        if shutil.which("rpicam-vid") is None:
+            raise RuntimeError("COSMO_CAPTURE=rpicam but rpicam-vid not found")
+        log.info("Capture: using rpicam-vid MJPEG")
+        return RpiCamVidCapture(width=640, height=480, fps=30)
+
+    # Try OpenCV first (Mac / USB webcam / sometimes Pi if V4L2 works)
+    log.info("Capture: trying OpenCV VideoCapture(0)")
+    cap = cv2.VideoCapture(0)
+    if not cap.isOpened():
+        cap.release()
+        cap = None
+
+    if cap is not None:
+        ok, frame = cap.read()
+        if ok and frame is not None:
+            log.info("Capture: OpenCV works")
+            return cap
+        log.warning("Capture: OpenCV opened but first read failed; falling back if possible")
+        cap.release()
+
+    # Auto fallback on Linux if rpicam-vid available
+    if sys.platform.startswith("linux") and shutil.which("rpicam-vid") is not None:
+        log.info("Capture: falling back to rpicam-vid MJPEG")
+        return RpiCamVidCapture(width=640, height=480, fps=30)
+
+    raise RuntimeError("No working capture backend found (OpenCV failed and rpicam-vid unavailable)")
+
 
 from randd.preview_server import FrameBuffer, start_preview_server
 
@@ -138,6 +239,13 @@ def main(detector, cap):
         frame_id += 1
         t_capture = time.monotonic()
 
+        if not ok:
+            log.error("cap.read() failed at frame_id=%d", frame_id)
+            break
+
+        if frame is None:
+            continue
+
         if frame_id == 1:
             log.info(
                 "First read: ok=%s shape=%s dtype=%s",
@@ -204,7 +312,13 @@ if __name__ == "__main__":
             log.info("ObjectDetector created OK")
 
             log.info("Opening camera index=0")
-            cap = cv2.VideoCapture(0)
+            cap = open_capture(log)
+            try:
+                main(detector, cap)
+            finally:
+                cap.release()
+                cv2.destroyAllWindows()
+
             opened = cap.isOpened()
             log.info("Camera opened=%s", opened)
 
