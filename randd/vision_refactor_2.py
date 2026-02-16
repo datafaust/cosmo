@@ -135,7 +135,7 @@ options = ObjectDetectorOptions(
 )
 
 port = 8000
-host = "127.0.0.1"
+host = "0.0.0.0"
 framebuf = FrameBuffer()
 log.info("HTTP_SERVER=%s host=%s port=%s", HTTP_SERVER, host, port)
 if HTTP_SERVER:
