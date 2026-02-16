@@ -173,9 +173,11 @@ def main(detector, cap):
             if cv2.waitKey(1) == 27: break
 
 if __name__ == "__main__":
-
+    log.info("Creating ObjectDetector (model_path=%s)", model_path)
     with ObjectDetector.create_from_options(options) as detector:
+        log.info("ObjectDetector created OK")
         cap = cv2.VideoCapture(0)
+        log.error("Camera ok")
         try:
             main(detector, cap)
         finally:
