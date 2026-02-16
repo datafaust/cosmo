@@ -2,32 +2,42 @@
 set -euo pipefail
 
 LABEL=${1:-run}
-APP_CMD=${2:-python3 vision_refactor_2.py}
+APP_CMD=${2:-"python -m randd.vision_refactor_2"}
 
-DURATION_SEC=${DURATION_SEC:-60}            # override: DURATION_SEC=120 ...
-INTERVAL_SEC=${INTERVAL_SEC:-1}             # pidstat interval
-TOP_INTERVAL_SEC=${TOP_INTERVAL_SEC:-2}     # top interval
-THERM_INTERVAL_SEC=${THERM_INTERVAL_SEC:-2} # thermal interval
+DURATION_SEC=${DURATION_SEC:-60}
+INTERVAL_SEC=${INTERVAL_SEC:-1}
+TOP_INTERVAL_SEC=${TOP_INTERVAL_SEC:-2}
+THERM_INTERVAL_SEC=${THERM_INTERVAL_SEC:-2}
 
-RUN_DIR=~/perf_runs/$(date +%Y%m%d_%H%M%S)_${LABEL}
+# Detect repo root (git), otherwise use current directory.
+if command -v git >/dev/null 2>&1 && git rev-parse --show-toplevel >/dev/null 2>&1; then
+  REPO_ROOT="$(git rev-parse --show-toplevel)"
+else
+  REPO_ROOT="$(pwd)"
+fi
+
+# Where to store runs (default: repo_root/perf_runs)
+RUNS_ROOT=${RUNS_ROOT:-"$REPO_ROOT/perf_runs"}
+
+RUN_DIR="$RUNS_ROOT/$(date +%Y%m%d_%H%M%S)_${LABEL}"
 mkdir -p "$RUN_DIR"
-cd "$RUN_DIR"
 
-echo "Run dir: $RUN_DIR"
-echo "Label:   $LABEL"
-echo "Command: $APP_CMD"
-echo "Duration: ${DURATION_SEC}s"
+echo "Repo root: $REPO_ROOT"
+echo "Run dir:   $RUN_DIR"
+echo "Label:     $LABEL"
+echo "Command:   $APP_CMD"
+echo "Duration:  ${DURATION_SEC}s"
+
+LOGGER_PIDS=()
 
 cleanup() {
   echo "Stopping loggers/app..."
 
-  # Stop app first
   if [[ -n "${APP_PID:-}" ]] && kill -0 "$APP_PID" 2>/dev/null; then
     kill "$APP_PID" 2>/dev/null || true
     wait "$APP_PID" 2>/dev/null || true
   fi
 
-  # Stop background loggers
   for pid in "${LOGGER_PIDS[@]:-}"; do
     kill "$pid" 2>/dev/null || true
   done
@@ -35,26 +45,22 @@ cleanup() {
 
   echo "Done. Logs in: $RUN_DIR"
 }
-
 trap cleanup EXIT INT TERM
 
-# Start app (tee to app.log)
-bash -lc "$APP_CMD" 2>&1 | tee app.log &
+# Start app FROM REPO_ROOT (important), but log into RUN_DIR
+bash -lc "cd '$REPO_ROOT' && $APP_CMD" 2>&1 | tee "$RUN_DIR/app.log" &
 APP_PID=$!
-echo "$APP_PID" > app.pid
+echo "$APP_PID" > "$RUN_DIR/app.pid"
 
-# Give it a moment to start
 sleep 1
 
-LOGGER_PIDS=()
-
-pidstat -p "$APP_PID" -t "$INTERVAL_SEC" > pidstat_threads.log &
+pidstat -p "$APP_PID" -t "$INTERVAL_SEC" > "$RUN_DIR/pidstat_threads.log" &
 LOGGER_PIDS+=("$!")
 
-pidstat -p "$APP_PID" -w "$INTERVAL_SEC" > pidstat_ctxsw.log &
+pidstat -p "$APP_PID" -w "$INTERVAL_SEC" > "$RUN_DIR/pidstat_ctxsw.log" &
 LOGGER_PIDS+=("$!")
 
-top -H -b -d "$TOP_INTERVAL_SEC" -p "$APP_PID" > top_threads.log &
+top -H -b -d "$TOP_INTERVAL_SEC" -p "$APP_PID" > "$RUN_DIR/top_threads.log" &
 LOGGER_PIDS+=("$!")
 
 (
@@ -62,19 +68,19 @@ LOGGER_PIDS+=("$!")
     echo "$(date +%s),$(vcgencmd measure_temp),$(vcgencmd get_throttled)"
     sleep "$THERM_INTERVAL_SEC"
   done
-) > thermal.log &
+) > "$RUN_DIR/thermal.log" &
 LOGGER_PIDS+=("$!")
 
-# Optional: basic system snapshot at start
 {
   echo "=== date ==="; date
+  echo "=== repo_root ==="; echo "$REPO_ROOT"
+  echo "=== runs_root ==="; echo "$RUNS_ROOT"
   echo "=== uname ==="; uname -a
   echo "=== lscpu ==="; (lscpu || true)
   echo "=== free ==="; free -h
   echo "=== vcgencmd start ==="; vcgencmd measure_temp; vcgencmd get_throttled
-} > system_info.log 2>&1
+} > "$RUN_DIR/system_info.log" 2>&1
 
-# Run for duration or until app exits
 end=$((SECONDS + DURATION_SEC))
 while kill -0 "$APP_PID" 2>/dev/null; do
   if (( SECONDS >= end )); then
