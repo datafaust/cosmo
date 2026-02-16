@@ -13,7 +13,7 @@ logging.basicConfig(level=logging.INFO)
 CV_SHOW = False
 HTTP_SERVER = True
 DETECT_EVERY_N = 3
-model_path = './randd/models/ssd_mobilenet_v2.tflite'
+model_path = './models/ssd_mobilenet_v2.tflite'
 
 BaseOptions = mp.tasks.BaseOptions
 ObjectDetector = mp.tasks.vision.ObjectDetector
