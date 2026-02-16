@@ -8,7 +8,18 @@ import logging
 from randd.preview_server import FrameBuffer, start_preview_server
 
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    force=True,   # important if any library configures logging before you
+)
+log = logging.getLogger("vision_refactor_2")
+
+
+log.info("Boot: starting")
+log.info("Versions: cv2=%s", getattr(cv2, "__version__", "unknown"))
+log.info("Versions: mediapipe=%s", getattr(mp, "__version__", "unknown"))
+
 
 CV_SHOW = False
 HTTP_SERVER = True
@@ -29,8 +40,11 @@ options = ObjectDetectorOptions(
 port = 8000
 host = '127.0.0.1'
 framebuf = FrameBuffer()
+log.info("HTTP_SERVER=%s host=%s port=%s", HTTP_SERVER, host, port)
 if HTTP_SERVER:
     start_preview_server(framebuf=framebuf, host=host, port=port)
+    log.info("Preview server started")
+
 
 
 @dataclass(frozen=True, slots=True)
