@@ -1,3 +1,4 @@
+# vision_refactor_2.py
 import cv2
 import mediapipe as mp
 import time
@@ -313,19 +314,6 @@ if __name__ == "__main__":
 
             log.info("Opening camera index=0")
             cap = open_capture(log)
-            try:
-                main(detector, cap)
-            finally:
-                cap.release()
-                cv2.destroyAllWindows()
-
-            opened = cap.isOpened()
-            log.info("Camera opened=%s", opened)
-
-            if not opened:
-                log.error("Camera failed to open. Likely wrong index/back-end on Pi.")
-                raise SystemExit(1)
-
             try:
                 main(detector, cap)
             finally:
