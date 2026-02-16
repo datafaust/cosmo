@@ -1,13 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Usage:
+#   ./perf_run.sh <label> [app_cmd]
+# Examples:
+#   ./perf_run.sh baseline0
+#   ./perf_run.sh baseline0 "python -m randd.vision_refactor_2"
+#   ./perf_run.sh baseline0 "/full/path/to/python -m randd.vision_refactor_2"
+#
+# Optional env vars:
+#   DURATION_SEC=60 INTERVAL_SEC=1 TOP_INTERVAL_SEC=2 THERM_INTERVAL_SEC=2 RUNS_ROOT=/path
+#   PYTHON_BIN=/full/path/to/python  (overrides detected python)
+
 LABEL=${1:-run}
-APP_CMD=${2:-"python -m randd.vision_refactor_2"}
+APP_CMD=${2:-""}
 
 DURATION_SEC=${DURATION_SEC:-60}
 INTERVAL_SEC=${INTERVAL_SEC:-1}
 TOP_INTERVAL_SEC=${TOP_INTERVAL_SEC:-2}
 THERM_INTERVAL_SEC=${THERM_INTERVAL_SEC:-2}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "ERROR: required command not found: $1"
+    echo "  Hint: sudo apt install -y sysstat   (for pidstat)"
+    exit 1
+  }
+}
+
+# Tools (pidstat may not be installed yet; we'll check before starting loggers)
+need_cmd top
+need_cmd vcgencmd
 
 # Detect repo root (git), otherwise use current directory.
 if command -v git >/dev/null 2>&1 && git rev-parse --show-toplevel >/dev/null 2>&1; then
@@ -16,17 +39,29 @@ else
   REPO_ROOT="$(pwd)"
 fi
 
-# Where to store runs (default: repo_root/perf_runs)
+# Runs folder location (default: repo_root/perf_runs)
 RUNS_ROOT=${RUNS_ROOT:-"$REPO_ROOT/perf_runs"}
-
 RUN_DIR="$RUNS_ROOT/$(date +%Y%m%d_%H%M%S)_${LABEL}"
 mkdir -p "$RUN_DIR"
 
-echo "Repo root: $REPO_ROOT"
-echo "Run dir:   $RUN_DIR"
-echo "Label:     $LABEL"
-echo "Command:   $APP_CMD"
-echo "Duration:  ${DURATION_SEC}s"
+# Pick python: prefer explicit PYTHON_BIN, else current PATH python (so venv wins)
+PYTHON_BIN=${PYTHON_BIN:-"$(command -v python || true)"}
+if [[ -z "${PYTHON_BIN}" ]]; then
+  echo "ERROR: python not found on PATH"
+  exit 1
+fi
+
+# Default command if not provided
+if [[ -z "$APP_CMD" ]]; then
+  APP_CMD="$PYTHON_BIN -m randd.vision_refactor_2"
+fi
+
+echo "Repo root:  $REPO_ROOT"
+echo "Run dir:    $RUN_DIR"
+echo "Label:      $LABEL"
+echo "Python bin: $PYTHON_BIN"
+echo "Command:    $APP_CMD"
+echo "Duration:   ${DURATION_SEC}s"
 
 LOGGER_PIDS=()
 
@@ -47,18 +82,36 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Start app FROM REPO_ROOT (important), but log into RUN_DIR
-bash -lc "cd '$REPO_ROOT' && $APP_CMD" 2>&1 | tee "$RUN_DIR/app.log" &
+# Snapshot environment + python identity (so we can prove venv was used)
+{
+  echo "=== date ==="; date
+  echo "=== repo_root ==="; echo "$REPO_ROOT"
+  echo "=== runs_root ==="; echo "$RUNS_ROOT"
+  echo "=== uname ==="; uname -a
+  echo "=== python ==="; "$PYTHON_BIN" -c "import sys; print(sys.executable); print(sys.version)"
+  echo "=== sys.path (first 5) ==="; "$PYTHON_BIN" -c "import sys; print('\n'.join(sys.path[:5]))"
+  echo "=== cv2 check ==="; "$PYTHON_BIN" -c "import cv2; print('cv2 OK', cv2.__version__)" || echo "cv2 IMPORT FAILED"
+  echo "=== free ==="; free -h || true
+  echo "=== vcgencmd start ==="; vcgencmd measure_temp; vcgencmd get_throttled
+} > "$RUN_DIR/system_info.log" 2>&1
+
+# Start app FROM REPO_ROOT (critical for ./models paths), no login shell
+# shellcheck disable=SC2090
+( cd "$REPO_ROOT" && eval "$APP_CMD" ) 2>&1 | tee "$RUN_DIR/app.log" &
 APP_PID=$!
 echo "$APP_PID" > "$RUN_DIR/app.pid"
 
 sleep 1
 
-pidstat -p "$APP_PID" -t "$INTERVAL_SEC" > "$RUN_DIR/pidstat_threads.log" &
-LOGGER_PIDS+=("$!")
-
-pidstat -p "$APP_PID" -w "$INTERVAL_SEC" > "$RUN_DIR/pidstat_ctxsw.log" &
-LOGGER_PIDS+=("$!")
+# Start loggers (pidstat optional but recommended)
+if command -v pidstat >/dev/null 2>&1; then
+  pidstat -p "$APP_PID" -t "$INTERVAL_SEC" > "$RUN_DIR/pidstat_threads.log" &
+  LOGGER_PIDS+=("$!")
+  pidstat -p "$APP_PID" -w "$INTERVAL_SEC" > "$RUN_DIR/pidstat_ctxsw.log" &
+  LOGGER_PIDS+=("$!")
+else
+  echo "WARNING: pidstat not found; install with: sudo apt install -y sysstat" | tee -a "$RUN_DIR/app.log"
+fi
 
 top -H -b -d "$TOP_INTERVAL_SEC" -p "$APP_PID" > "$RUN_DIR/top_threads.log" &
 LOGGER_PIDS+=("$!")
@@ -71,16 +124,7 @@ LOGGER_PIDS+=("$!")
 ) > "$RUN_DIR/thermal.log" &
 LOGGER_PIDS+=("$!")
 
-{
-  echo "=== date ==="; date
-  echo "=== repo_root ==="; echo "$REPO_ROOT"
-  echo "=== runs_root ==="; echo "$RUNS_ROOT"
-  echo "=== uname ==="; uname -a
-  echo "=== lscpu ==="; (lscpu || true)
-  echo "=== free ==="; free -h
-  echo "=== vcgencmd start ==="; vcgencmd measure_temp; vcgencmd get_throttled
-} > "$RUN_DIR/system_info.log" 2>&1
-
+# Run for duration or until app exits
 end=$((SECONDS + DURATION_SEC))
 while kill -0 "$APP_PID" 2>/dev/null; do
   if (( SECONDS >= end )); then
