@@ -97,8 +97,15 @@ trap cleanup EXIT INT TERM
 
 # Start app FROM REPO_ROOT (critical for ./models paths), no login shell
 # shellcheck disable=SC2090
-( cd "$REPO_ROOT" && eval "$APP_CMD" ) 2>&1 | tee "$RUN_DIR/app.log" &
+(
+  cd "$REPO_ROOT"
+  exec bash -c "exec $APP_CMD"
+) > >(tee "$RUN_DIR/app.log") 2>&1 &
 APP_PID=$!
+echo "$APP_PID" > "$RUN_DIR/app.pid"
+
+# Helpful proof: what process is PID?
+ps -p "$APP_PID" -o pid=,comm=,args= > "$RUN_DIR/app_ps.log" 2>/dev/null || true
 echo "$APP_PID" > "$RUN_DIR/app.pid"
 
 sleep 1
