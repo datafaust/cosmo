@@ -249,9 +249,10 @@ class TFLiteObjectDetector:
         x = resized[np.newaxis, :, :, :]
 
         if self.in_dtype == np.float32:
-            # Most float SSD models expect 0..1; some expect -1..1 (see Fix 2)
-            x = x.astype(np.float32) / 255.0
+            x = x.astype(np.float32)
+            x = (x - 127.5) / 127.5   # -1..1
             return x
+
 
         if self.in_dtype == np.uint8:
             # For uint8 quant models: feed raw 0..255
