@@ -36,6 +36,7 @@ htmlcov/
 .cache/
 
 # Virtual environments
+.venv_mp/
 .venv/
 venv/
 ENV/
