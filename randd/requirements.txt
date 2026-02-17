@@ -1,3 +1,6 @@
 # Core deps
-opencv-python
-mediapipe
+#opencv-python
+#mediapipe
+numpy>=1.23
+opencv-python-headless>=4.8
+tflite-runtime>=2.12

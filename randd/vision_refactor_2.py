@@ -224,143 +224,44 @@ def encode_frame(frame, publish):
         return
     publish(buf.tobytes())
 
-# def main(detector, cap):
-#     log.info("Entering main loop")
-#     t0 = time.monotonic()
-#     frame_id = 0
-#     frame_detections: list[CosmoDetection] = []
-#     infer_count = 0
-
-#     last_beat = time.monotonic()
-#     last_fps_t = time.monotonic()
-#     last_fps_frame = 0
-
-#     while True:
-#         ok, frame = cap.read()
-#         frame_id += 1
-#         t_capture = time.monotonic()
-
-#         if not ok:
-#             log.error("cap.read() failed at frame_id=%d", frame_id)
-#             break
-
-#         if frame is None:
-#             continue
-
-#         if frame_id == 1:
-#             log.info(
-#                 "First read: ok=%s shape=%s dtype=%s",
-#                 ok,
-#                 getattr(frame, "shape", None),
-#                 getattr(frame, "dtype", None),
-#             )
-
-#         if not ok:
-#             log.error("cap.read() failed at frame_id=%d", frame_id)
-#             break
-
-#         frame_timestamp_ms = calculate_frame_ts(t0, t_capture)
-
-#         detect = (frame_id % DETECT_EVERY_N == 0)
-#         if detect:
-#             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-#             raw_detections = make_detections(detector, rgb, frame_timestamp_ms)
-#             capture_detections(raw_detections, frame_detections)
-
-#             infer_count += 1
-#             if infer_count == 1:
-#                 log.info("First inference OK (ts_ms=%d) dets=%d", frame_timestamp_ms, len(raw_detections))
-
-#         encode_needed = HTTP_SERVER and framebuf.should_encode(2.0)
-#         need_overlay = CV_SHOW or encode_needed
-
-#         if need_overlay:
-#             draw_labels(frame, frame_detections)
-
-#         if encode_needed:
-#             preview = cv2.resize(frame, (0, 0), fx=0.5, fy=0.5)
-#             encode_frame(preview, framebuf.update)
-
-#         if CV_SHOW:
-#             cv2.imshow("frame", frame)
-#             if cv2.waitKey(1) == 27:
-#                 log.info("ESC pressed, exiting")
-#                 break
-
-#         # heartbeat every ~2s
-#         now = time.monotonic()
-#         if now - last_beat > 2.0:
-#             # rough FPS
-#             dt = now - last_fps_t
-#             frames = frame_id - last_fps_frame
-#             fps = frames / dt if dt > 0 else 0.0
-#             log.info(
-#                 "Heartbeat: frame_id=%d infer_count=%d dets_cached=%d encode_needed=%s fps=%.1f",
-#                 frame_id,
-#                 infer_count,
-#                 len(frame_detections),
-#                 encode_needed,
-#                 fps,
-#             )
-#             last_beat = now
-#             last_fps_t = now
-#             last_fps_frame = frame_id
-
 def main(detector, cap):
     log.info("Entering main loop")
     t0 = time.monotonic()
-
-    # Counters
-    read_id = 0            # every cap.read() attempt
-    decoded_id = 0         # frames that are actually decoded (frame is not None)
-    none_count = 0         # ok=True but no frame yet (common for MJPEG pipe)
-    read_fail_count = 0
-
+    frame_id = 0
     frame_detections: list[CosmoDetection] = []
     infer_count = 0
 
     last_beat = time.monotonic()
     last_fps_t = time.monotonic()
-    last_reads = 0
-    last_decoded = 0
-    last_infer = 0
+    last_fps_frame = 0
 
     while True:
-        read_id += 1
         ok, frame = cap.read()
+        frame_id += 1
         t_capture = time.monotonic()
 
         if not ok:
-            read_fail_count += 1
-            log.error(
-                "cap.read() failed at read_id=%d decoded_id=%d fails=%d",
-                read_id, decoded_id, read_fail_count
-            )
+            log.error("cap.read() failed at frame_id=%d", frame_id)
             break
 
-        # MJPEG pipe often returns (True, None) until a full JPEG arrives.
         if frame is None:
-            none_count += 1
-            # Optional: tiny sleep to avoid busy-spin when MJPEG hasn't produced a full frame yet.
-            # Helps keep read_fps sane and reduces wasted CPU.
-            time.sleep(0.001)
             continue
 
-        decoded_id += 1
-
-        if decoded_id == 1:
+        if frame_id == 1:
             log.info(
-                "First DECODED frame: shape=%s dtype=%s (read_id=%d none_skips=%d)",
+                "First read: ok=%s shape=%s dtype=%s",
+                ok,
                 getattr(frame, "shape", None),
                 getattr(frame, "dtype", None),
-                read_id,
-                none_count,
             )
+
+        if not ok:
+            log.error("cap.read() failed at frame_id=%d", frame_id)
+            break
 
         frame_timestamp_ms = calculate_frame_ts(t0, t_capture)
 
-        # Schedule detection on *decoded frames*, not read polling iterations.
-        detect = (decoded_id % DETECT_EVERY_N == 0)
+        detect = (frame_id % DETECT_EVERY_N == 0)
         if detect:
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             raw_detections = make_detections(detector, rgb, frame_timestamp_ms)
@@ -386,40 +287,24 @@ def main(detector, cap):
                 log.info("ESC pressed, exiting")
                 break
 
-        # Heartbeat every ~2s
+        # heartbeat every ~2s
         now = time.monotonic()
         if now - last_beat > 2.0:
+            # rough FPS
             dt = now - last_fps_t
-            d_reads = read_id - last_reads
-            d_decoded = decoded_id - last_decoded
-            d_infer = infer_count - last_infer
-
-            read_fps = d_reads / dt if dt > 0 else 0.0
-            decoded_fps = d_decoded / dt if dt > 0 else 0.0
-            infer_hz = d_infer / dt if dt > 0 else 0.0
-            decode_ratio = (d_decoded / d_reads) if d_reads > 0 else 0.0
-
+            frames = frame_id - last_fps_frame
+            fps = frames / dt if dt > 0 else 0.0
             log.info(
-                "Heartbeat: reads=%d decoded=%d none=%d infer_count=%d dets_cached=%d "
-                "encode_needed=%s decoded_fps=%.1f infer_hz=%.2f decode_ratio=%.2f read_fps=%.1f",
-                read_id,
-                decoded_id,
-                none_count,
+                "Heartbeat: frame_id=%d infer_count=%d dets_cached=%d encode_needed=%s fps=%.1f",
+                frame_id,
                 infer_count,
                 len(frame_detections),
                 encode_needed,
-                decoded_fps,
-                infer_hz,
-                decode_ratio,
-                read_fps,
+                fps,
             )
-
             last_beat = now
             last_fps_t = now
-            last_reads = read_id
-            last_decoded = decoded_id
-            last_infer = infer_count
-
+            last_fps_frame = frame_id
 
 if __name__ == "__main__":
     try:
