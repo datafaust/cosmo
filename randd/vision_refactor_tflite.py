@@ -242,34 +242,29 @@ class TFLiteObjectDetector:
         return arr
 
     def _preprocess(self, frame_bgr: np.ndarray) -> np.ndarray:
-        # Convert to RGB and resize to model input size
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         resized = cv2.resize(rgb, (self.in_w, self.in_h), interpolation=cv2.INTER_LINEAR)
 
         # Add batch dimension
         x = resized[np.newaxis, :, :, :]
 
-        # Quantize / normalize depending on input dtype
         if self.in_dtype == np.float32:
-            x = x.astype(np.float32)
-            # Most float models accept [0,1]
-            x = x / 255.0
+            # Most float SSD models expect 0..1; some expect -1..1 (see Fix 2)
+            x = x.astype(np.float32) / 255.0
             return x
 
-        # uint8 / int8 quantized models
-        x_f = x.astype(np.float32)
-        scale, zero = self.in_quant
-        if scale and scale > 0:
-            x_q = (x_f / float(scale) + float(zero)).round()
-        else:
-            x_q = x_f  # assume 0..255 matches uint8 input
-
         if self.in_dtype == np.uint8:
-            x_q = np.clip(x_q, 0, 255).astype(np.uint8)
-        else:
-            # int8
-            x_q = np.clip(x_q, -128, 127).astype(np.int8)
-        return x_q
+            # For uint8 quant models: feed raw 0..255
+            return x.astype(np.uint8)
+
+        if self.in_dtype == np.int8:
+            # Common int8 path (many mobilenet quant models are zero-centered around 128)
+            x = x.astype(np.int16) - 128
+            return x.astype(np.int8)
+
+        # Fallback
+        return x.astype(self.in_dtype)
+
 
     def _parse_outputs(self, outs: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
         """
