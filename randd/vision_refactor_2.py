@@ -133,6 +133,7 @@ def main(detector, cap):
     while True:
         if pf == "Linux":
             frame = cap.capture_array()
+            print(frame.shape, frame.dtype)
         else:
             ok, frame = cap.read()
             if not ok: break
