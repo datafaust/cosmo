@@ -191,12 +191,12 @@ def main(detector, cap):
         # --- capture ---
         t_cap0 = time.perf_counter()
         if pf == "Linux":
-            raw = cap.capture_array()
+            frame = cap.capture_array()
             # normalize to BGR for the rest of the pipeline
-            if raw.ndim == 3 and raw.shape[2] == 4:
-                frame = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
-            else:
-                frame = raw
+            #if raw.ndim == 3 and raw.shape[2] == 4:
+            #    frame = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
+            #else:
+            #    frame = raw
         else:
             ok, frame = cap.read()
             if not ok:
@@ -256,7 +256,7 @@ if __name__ == "__main__":
     with mp.tasks.vision.ObjectDetector.create_from_options(options) as detector:
         if pf == "Linux":
             cap = Picamera2()
-            cap.configure(cap.create_preview_configuration(main={"size": (640, 480)}))
+            cap.configure(cap.create_preview_configuration(main={"size": (640, 480), "format": "BGR888"}))
             cap.start()
         else:
             cap = cv2.VideoCapture(0)
