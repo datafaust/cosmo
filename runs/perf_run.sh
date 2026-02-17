@@ -5,8 +5,8 @@ set -euo pipefail
 #   ./perf_run.sh <label> [app_cmd]
 # Examples:
 #   ./perf_run.sh baseline0
-#   ./perf_run.sh baseline0 "python -m randd.vision_refactor_2"
-#   ./perf_run.sh baseline0 "/full/path/to/python -m randd.vision_refactor_2"
+#   ./perf_run.sh baseline0 "python -m randd.vision_refactor_hz"
+#   ./perf_run.sh baseline0 "/full/path/to/python -m randd.vision_refactor_hz"
 #
 # Optional env vars:
 #   DURATION_SEC=60 INTERVAL_SEC=1 TOP_INTERVAL_SEC=2 THERM_INTERVAL_SEC=2 RUNS_ROOT=/path
@@ -53,7 +53,7 @@ fi
 
 # Default command if not provided
 if [[ -z "$APP_CMD" ]]; then
-  APP_CMD="$PYTHON_BIN -m randd.vision_refactor_2"
+  APP_CMD="$PYTHON_BIN -m randd.vision_refactor_hz"
 fi
 
 echo "Repo root:  $REPO_ROOT"

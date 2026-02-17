@@ -181,20 +181,6 @@ class Perf:
         self.t_start = time.perf_counter()
 
 
-# run detection 5 times a second
-TARGET_DET_HZ = 5
-next_t = time.monotonic()
-
-while True:
-    now = time.monotonic()
-    if now < next_t:
-        time.sleep(next_t - now)
-        continue
-    next_t += 1.0 / TARGET_DET_HZ
-
-
-
-
 
 
 def main(detector, cap):
