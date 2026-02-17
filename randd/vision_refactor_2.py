@@ -3,6 +3,12 @@ import mediapipe as mp
 import time
 from dataclasses import dataclass
 import logging
+import platform
+
+pf = platform.system()
+
+if pf == "Linux":
+    from picamera2 import Picamera2 
 
 #from preview_server import FrameBuffer, start_preview_server
 from randd.preview_server import FrameBuffer, start_preview_server
@@ -13,7 +19,7 @@ logging.basicConfig(level=logging.INFO)
 CV_SHOW = False
 HTTP_SERVER = True
 DETECT_EVERY_N = 3
-model_path = './randd/models/ssd_mobilenet_v2.tflite'
+model_path = './models/ssd_mobilenet_v2.tflite'
 
 BaseOptions = mp.tasks.BaseOptions
 ObjectDetector = mp.tasks.vision.ObjectDetector
@@ -125,11 +131,16 @@ def main(detector, cap):
     frame_detections=[]
 
     while True:
-        ok, frame = cap.read()
+        if pf == "Linux":
+            frame = cap.capture_array()
+        else:
+            ok, frame = cap.read()
+            if not ok: break
+        
         frame_id+=1
         t_capture=time.monotonic()
         #FrameData(frame_id=frame_id, t_capture=t_capture)
-        if not ok: break
+        
         #rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         frame_timestamp_ms = calculate_frame_ts(t0, t_capture)
         #print(rgb)
@@ -161,7 +172,15 @@ def main(detector, cap):
 if __name__ == "__main__":
 
     with ObjectDetector.create_from_options(options) as detector:
-        cap = cv2.VideoCapture(0)
+        
+        if pf == "Linux":
+            cap = Picamera2()
+            cap.configure(cap.create_preview_configuration(main={"size": (640,480)}))
+            cap.start()
+        else:
+            cap = cv2.VideoCapture(0)
+
+
         try:
             main(detector, cap)
         finally:
