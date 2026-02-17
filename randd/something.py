@@ -1,37 +1,24 @@
-import types
-from dataclasses import dataclass
+import time
 
+TARGET_HZ = 5.0
+period = 1.0 / TARGET_HZ
 
+next_t = time.monotonic()  # first tick runs immediately
 
+while True:
+    now = time.monotonic()
 
-@dataclass
-class BoundingBox:
-    origin_x : int
-    origin_y : int
-    width : int
-    height : int
+    if now < next_t:
+        time.sleep(next_t - now)
+        continue
 
-@dataclass
-class Category:
-    score: float
-    category_name : str
+    # If we're late, skip ahead so we don't run a bunch of back-to-back ticks
+    if now - next_t > period:
+        missed = int((now - next_t) // period)
+        next_t += missed * period
 
-@dataclass
-class Detection:
-    bounding_box: BoundingBox
-    categories: Category
+    # Schedule the next tick
+    next_t += period
 
+    # --- do your tick work here (capture + detect) ---
 
-
-mock = [
-    Detection(
-        bounding_box=BoundingBox(
-            origin_x=87, origin_y=300, width=839, height=417
-        ),
-        categories=[Category(score=.88, category_name='person')]
-    )
-]
-
-
-for det in mock:
-    print(det.categories[0])
