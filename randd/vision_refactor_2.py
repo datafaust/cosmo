@@ -16,11 +16,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("vision")
 
 CV_SHOW = False
-HTTP_SERVER = True
+HTTP_SERVER = False
 DETECT_EVERY_N = 3
 LOG_EVERY_N = 30  # <-- perf summary cadence (keep >= 20 to reduce logging overhead)
 
 model_path = "./models/ssd_mobilenet_v2.tflite"
+#model_path = "./models/efficientdet_lite0.tflite"
 
 BaseOptions = mp.tasks.BaseOptions
 ObjectDetectorOptions = mp.tasks.vision.ObjectDetectorOptions
@@ -30,6 +31,7 @@ options = ObjectDetectorOptions(
     base_options=BaseOptions(model_asset_path=model_path),
     max_results=3,
     running_mode=VisionRunningMode.VIDEO,
+    category_allowlist=["person", "cat", "stove", "refrigerator", "oven", "microwave"],
 )
 
 port = 8000
