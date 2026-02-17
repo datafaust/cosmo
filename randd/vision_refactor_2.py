@@ -33,7 +33,7 @@ options = ObjectDetectorOptions(
 
 
 port = 8000
-host = '127.0.0.1'
+host = '0.0.0.0'
 framebuf = FrameBuffer()
 if HTTP_SERVER:
     start_preview_server(framebuf=framebuf, host=host, port=port)
