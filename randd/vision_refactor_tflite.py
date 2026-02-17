@@ -11,13 +11,16 @@ from picamera2 import Picamera2
 
 # TFLite interpreter (prefer lightweight tflite_runtime on Pi)
 try:
-    from tflite_runtime.interpreter import Interpreter
-    _TFLITE_BACKEND = "tflite_runtime"
+    from ai_edge_litert.interpreter import Interpreter
+    _TFLITE_BACKEND = "ai-edge-litert"
 except Exception:
-    from tensorflow.lite.python.interpreter import Interpreter  # heavier, fallback
-    _TFLITE_BACKEND = "tensorflow.lite"
+    try:
+        from tflite_runtime.interpreter import Interpreter
+        _TFLITE_BACKEND = "tflite_runtime"
+    except Exception:
+        from tensorflow.lite.python.interpreter import Interpreter
+        _TFLITE_BACKEND = "tensorflow.lite"
 
-from randd.preview_server import FrameBuffer, start_preview_server
 
 # ---------------- logging ----------------
 logging.basicConfig(
