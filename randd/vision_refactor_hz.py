@@ -20,7 +20,7 @@ TARGET_HZ = 5
 period = 1.0 / TARGET_HZ
 
 
-CV_SHOW = True
+CV_SHOW = False
 HTTP_SERVER = False
 model_path = "./models/ssd_mobilenet_v2.tflite"
 #model_path = "./models/efficientdet_lite0.tflite"
