@@ -18,7 +18,7 @@ log = logging.getLogger("vision")
 
 TARGET_HZ = 10
 period = 1.0 / TARGET_HZ
-CV_SHOW = True
+CV_SHOW = False
 
 
 def main(cap):
