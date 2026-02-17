@@ -17,6 +17,8 @@ log = logging.getLogger("vision")
 
 
 TARGET_HZ = 5
+DETECT_HZ = 3.0
+det_period = 1.0 / DETECT_HZ
 period = 1.0 / TARGET_HZ
 
 
@@ -183,6 +185,7 @@ def main(detector, cap):
     frame_detections: list[CosmoDetection] = []
     t0 = time.monotonic()
     next_t = time.monotonic()
+    next_det_t = time.monotonic()
 
     perf = Perf(log_every=30)
 
@@ -211,21 +214,24 @@ def main(detector, cap):
             ok, frame = cap.read()
             if not ok:
                 break
+        do_detect = (now >= next_det_t)
         perf.mark("capture")
-        
-        # create frame_timestamp
-        t_capture = time.monotonic()
-        frame_timestamp_ms = calculate_frame_ts(t0, t_capture)
 
-        # convert to RGB for the detector
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        perf.mark("cvt_color")
+        if do_detect:
+            next_det_t += det_period
+            # create frame_timestamp
+            t_capture = time.monotonic()
+            frame_timestamp_ms = calculate_frame_ts(t0, t_capture)
 
-        raw_detections = make_detections(detector, frame_rgb, frame_timestamp_ms)
-        perf.mark("detect")
+            # convert to RGB for the detector
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            perf.mark("cvt_color")
 
-        capture_detections(raw_detections, frame_detections)
-        perf.mark("capture_dets")
+            raw_detections = make_detections(detector, frame_rgb, frame_timestamp_ms)
+            perf.mark("detect")
+
+            capture_detections(raw_detections, frame_detections)
+            perf.mark("capture_dets")
 
         # --- overlay / encode decision ---
         encode_needed = HTTP_SERVER and framebuf.should_encode(2.0)
