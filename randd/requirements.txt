@@ -1,7 +1,6 @@
 # Core deps
 #opencv-python
-#mediapipe
-opencv-python-headless>=4.8
-numpy>=1.23
-ai-edge-litert>=2.1.2
+mediapipe
+
+
 
