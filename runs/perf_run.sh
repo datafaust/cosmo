@@ -53,7 +53,7 @@ fi
 
 # Default command if not provided
 if [[ -z "$APP_CMD" ]]; then
-  APP_CMD="$PYTHON_BIN -m randd.vision_refactor_hz"
+  APP_CMD="$PYTHON_BIN -m randd.basic_capture"
 fi
 
 echo "Repo root:  $REPO_ROOT"
