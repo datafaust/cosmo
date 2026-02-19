@@ -144,6 +144,63 @@ echo "Duration:    ${DURATION_SEC}s"
 
 LOGGER_PIDS=()
 
+merge_run_outputs() {
+  local out="$RUN_DIR/combined.txt"
+  : > "$out"
+
+  {
+    echo "=== combined run output ==="
+    echo "date: $(date)"
+    echo "label: $LABEL"
+    echo "script_dir: $SCRIPT_DIR"
+    echo "caller_cwd: $CALLER_CWD"
+    echo "repo_root: ${REPO_ROOT:-"(unknown)"}"
+    echo "run_dir: $RUN_DIR"
+    echo "out_dir: $OUT_DIR"
+    echo "app_cwd: $APP_CWD"
+    echo "command: $APP_CMD"
+    echo
+  } >> "$out"
+
+  local ordered=(
+    "system_info.log"
+    "app_ps.log"
+    "app.pid"
+    "app.log"
+    "pidstat_threads.log"
+    "pidstat_ctxsw.log"
+    "top_threads.log"
+    "thermal.log"
+  )
+
+  local seen=""
+
+  append_file() {
+    local f="$1"
+    [[ -f "$f" ]] || return 0
+    echo -e "\n\n===== FILE: $(basename "$f") =====\n" >> "$out"
+    cat "$f" >> "$out"
+  }
+
+  for name in "${ordered[@]}"; do
+    append_file "$RUN_DIR/$name"
+    seen+="|$name|"
+  done
+
+  # Any other .log/.txt in RUN_DIR not already included
+  shopt -s nullglob
+  for f in "$RUN_DIR"/*.log "$RUN_DIR"/*.txt; do
+    base="$(basename "$f")"
+    if [[ "$seen" == *"|$base|"* ]]; then
+      continue
+    fi
+    append_file "$f"
+  done
+  shopt -u nullglob
+
+  echo "Wrote merged output: $out"
+}
+
 cleanup() {
   echo "Stopping loggers/app..."
 
@@ -156,6 +213,8 @@ cleanup() {
     kill "$pid" 2>/dev/null || true
   done
   wait 2>/dev/null || true
+
+  merge_run_outputs || true
 
   echo "Done. Logs in: $RUN_DIR"
   echo "App OUT_DIR:  $OUT_DIR"
@@ -224,6 +283,7 @@ while kill -0 "$APP_PID" 2>/dev/null; do
   fi
   sleep 1
 done
+
 
 
 
