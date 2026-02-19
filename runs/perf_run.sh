@@ -6,14 +6,16 @@ set -euo pipefail
 #
 # Examples:
 #   ./perf_run.sh baseline0
-#   ./perf_run.sh baseline0 "python vision_a.py"
-#   ./perf_run.sh baseline0 "/full/path/to/python vision_a.py"
+#   ./perf_run.sh baseline0 "python randd/vision_a.py"
+#   ./perf_run.sh baseline0 "/full/path/to/python /full/path/to/vision_a.py"
 #
 # Optional env vars:
 #   DURATION_SEC=60 INTERVAL_SEC=1 TOP_INTERVAL_SEC=2 THERM_INTERVAL_SEC=2
 #   RUNS_ROOT=/path/to/perf_runs
 #   PYTHON_BIN=/full/path/to/python
-#   OUT_DIR=/some/output/dir   (exported to the app; created if missing)
+#   OUT_DIR=/some/output/dir (exported to the app; created if missing)
+#   REPO_ROOT=/path/to/repo  (override auto-detect)
+#   APP_PATH=/path/to/vision_a.py (override auto-find)
 
 LABEL=${1:-run}
 APP_CMD=${2:-""}
@@ -35,11 +37,33 @@ need_cmd() {
 need_cmd top
 need_cmd vcgencmd
 
-# Detect repo root (git), otherwise use current directory.
-if command -v git >/dev/null 2>&1 && git rev-parse --show-toplevel >/dev/null 2>&1; then
+# --- Find repo root robustly (can run from anywhere) ---
+# Priority:
+#   1) explicit REPO_ROOT env var
+#   2) git root from current directory (if we're inside repo)
+#   3) walk up from script location to find a .git directory
+if [[ -n "${REPO_ROOT:-}" ]]; then
+  REPO_ROOT="$(cd "$REPO_ROOT" && pwd)"
+elif command -v git >/dev/null 2>&1 && git rev-parse --show-toplevel >/dev/null 2>&1; then
   REPO_ROOT="$(git rev-parse --show-toplevel)"
 else
-  REPO_ROOT="$(pwd)"
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  # Walk up to 8 levels looking for .git
+  FOUND=""
+  CUR="$SCRIPT_DIR"
+  for _ in {1..8}; do
+    if [[ -d "$CUR/.git" ]]; then
+      FOUND="$CUR"
+      break
+    fi
+    CUR="$(dirname "$CUR")"
+  done
+  if [[ -n "$FOUND" ]]; then
+    REPO_ROOT="$FOUND"
+  else
+    # last resort: where you invoked it
+    REPO_ROOT="$(pwd)"
+  fi
 fi
 
 # Runs folder location (default: repo_root/perf_runs)
@@ -54,9 +78,23 @@ if [[ -z "${PYTHON_BIN}" ]]; then
   exit 1
 fi
 
-# Default command if not provided: run vision_a.py from repo root
+# Default app resolution if not provided:
+# - use APP_PATH if set
+# - else find vision_a.py within repo
 if [[ -z "$APP_CMD" ]]; then
-  APP_CMD="$PYTHON_BIN vision_a.py"
+  if [[ -n "${APP_PATH:-}" ]]; then
+    APP_PATH="$(cd "$(dirname "$APP_PATH")" && pwd)/$(basename "$APP_PATH")"
+  else
+    APP_PATH="$(find "$REPO_ROOT" -maxdepth 6 -type f -name 'vision_a.py' | head -n 1 || true)"
+  fi
+
+  if [[ -z "$APP_PATH" ]]; then
+    echo "ERROR: vision_a.py not found under $REPO_ROOT"
+    echo "  Fix: set APP_PATH=/full/path/to/vision_a.py OR pass an explicit app_cmd"
+    exit 1
+  fi
+
+  APP_CMD="$PYTHON_BIN $APP_PATH"
 fi
 
 # OUT_DIR: if not set, put outputs under this run directory
