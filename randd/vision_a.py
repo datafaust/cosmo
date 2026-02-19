@@ -21,7 +21,7 @@ else:
     host = "127.0.0.1"
 port = 8000
 
-HTTP_SERVER = True
+HTTP_SERVER = False
 
 @dataclass
 class Frame:
