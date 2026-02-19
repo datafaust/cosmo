@@ -19,7 +19,7 @@ else:
     host = "127.0.0.1"
 port = 8000
 
-HTTP_SERVER = False
+HTTP_SERVER = True
 
 @dataclass
 class Frame:
@@ -201,7 +201,7 @@ if platf == "Linux":
     #cfg = cap.create_video_configuration(main={"size": (640, 480), "format": "BGR888"})
     cfg = cap.create_video_configuration(main={"size": (256, 256), "format": "RGB888"})
     cap.start()
-    
+
 else:
     cap = cv2.VideoCapture(0)
 
