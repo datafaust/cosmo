@@ -10,18 +10,26 @@ from collections import deque
 from time import monotonic, sleep, perf_counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer, HTTPServer
 from urllib.parse import urlparse
+import mediapipe as mp
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("vision")
 
-platf =  platform.system()
-if platf == "Linux":
-    host = "0.0.0.0"
-else:
-    host = "127.0.0.1"
-port = 8000
 
-HTTP_SERVER = False
+
+
+DETECT_EVERY_N = 3
+
+model_path = "./models/ssd_mobilenet_v2.tflite"
+
+BaseOptions = mp.tasks.BaseOptions
+ObjectDetectorOptions = mp.tasks.vision.ObjectDetectorOptions
+VisionRunningMode = mp.tasks.vision.RunningMode
+
+options = ObjectDetectorOptions(
+    base_options=BaseOptions(model_asset_path=model_path),
+    max_results=3,
+    running_mode=VisionRunningMode.VIDEO,
+    category_allowlist=["person", "cat", "stove", "refrigerator", "oven", "microwave"],
+)
 
 @dataclass
 class Frame:
@@ -92,6 +100,112 @@ class FrameBuffer:
                 self.cond.wait(timeout=timeout)
             return self.jpg, self.seq
         
+
+@dataclass(frozen=True, slots=True)
+class ObjBBOX:
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+
+@dataclass(frozen=True, slots=True)
+class CosmoDetection:
+    label: str
+    score: float
+    box: ObjBBOX
+
+
+def draw_labels(frame, frame_dets):
+    for det in frame_dets:
+        cv2.rectangle(frame, (det.box.x1, det.box.y1), (det.box.x2, det.box.y2), (0, 255, 0), 2)
+        cv2.putText(
+            frame,
+            str(det.label),
+            (det.box.x1, det.box.y1),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1,
+            (0, 0, 0),
+            2,
+            cv2.LINE_AA,
+        )
+    return frame
+
+def make_detections(detector, frame_rgb, frame_ts_ms, enforce_conf_thresh=True, conf_thresh=0.5):
+    try:
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
+        detection_result = detector.detect_for_video(mp_image, frame_ts_ms)
+        dets = detection_result.detections or []
+        if enforce_conf_thresh:
+            dets = [d for d in dets if d.categories and d.categories[0].score >= conf_thresh]
+        return dets
+    except Exception:
+        log.exception("make_detections failed (frame_ts=%s)", frame_ts_ms)
+        return []
+    
+
+def capture_detections(raw_detections, out: list[CosmoDetection]) -> None:
+    out.clear()
+    for det in raw_detections:
+        label = det.categories[0].category_name if det.categories else None
+        score = det.categories[0].score if det.categories else None
+
+        x1 = det.bounding_box.origin_x
+        y1 = det.bounding_box.origin_y
+        x2 = det.bounding_box.origin_x + det.bounding_box.width
+        y2 = det.bounding_box.origin_y + det.bounding_box.height
+
+        out.append(
+            CosmoDetection(label=label, score=score, box=ObjBBOX(int(x1), int(y1), int(x2), int(y2)))
+        )
+
+
+def calculate_frame_ts(start, end):
+    return int((end - start) * 1000)
+
+# detection consumer
+# 1. must accept a detector object (mediapipe or whatever)
+# 2. while loop or not stop runs detections
+
+def detection_consumer(store: FrameBuffer, stop: Event, detector):
+    frame_detections : list[CosmoDetection] = []
+    last = 0
+    while not stop.is_set():
+        f, seq = store.wait_latest_frame(last, timeout=0.5)
+        if f is None:
+            continue
+        last = seq
+        
+        frame_rgb = cv2.cvtColor(f.latest_frame, cv2.COLOR_BGR2RGB)
+
+        # make detections on f.latest_frame using the detector object
+        raw_detections = make_detections(detector, frame_rgb, f.capture_time)
+
+        # take raw detections and capture the detections we care about
+        #print(raw_detections)
+        capture_detections(raw_detections, frame_detections)
+        #if frame_detections:
+        #    print(f"{frame_detections[0].label} at {monotonic()}")
+
+def run_detection_consumer(store: FrameBuffer, stop: Event):
+    with mp.tasks.vision.ObjectDetector.create_from_options(options) as detector:
+        detection_consumer(store, stop, detector)
+
+
+### ------------------------------------------
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("vision")
+
+platf =  platform.system()
+if platf == "Linux":
+    host = "0.0.0.0"
+else:
+    host = "127.0.0.1"
+port = 8000
+
+HTTP_SERVER = False
+
+
 
 def make_preview_handler(framebuf: FrameBuffer):
     class Handler(BaseHTTPRequestHandler):
@@ -185,6 +299,8 @@ def latest_consumer(store: FrameBuffer, stop: Event):
         if f is None:
             continue
         last = seq
+
+
 
 def encode_frame(frame_bgr, publish):
     ok, buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
@@ -290,22 +406,35 @@ else:
 def frame_producer(store: FrameBuffer, cap, platf, stop: Event):
     frame_id = 0
     perf = Perf()
-    capture_ts = monotonic()
+    t0 = monotonic()
     
 
     while not stop.is_set():    
         t_loop0 = perf_counter() 
         frame_id += 1
+        capture_ts = monotonic()
         
         # ----------------
         # CAPTURE timing
         # ----------------
+        #capture_ts = monotonic()
         t_cap0 = perf_counter()
         if platf == "Linux":
             # do pi camera stuff
             
             frame = cap.capture_array()
             perf.add("capture", perf_counter() - t_cap0)
+
+
+            # ----------------
+            # 4) PUBLISH FRAME to store (for detection consumer and http server)
+            # ----------------          
+            frame_ts_ms = calculate_frame_ts(t0, monotonic())
+            t_pub0 = perf_counter()
+            store.publish_frame(
+                frame = Frame(framed_id=frame_id,  capture_time=frame_ts_ms, latest_frame=frame)
+                ) 
+            perf.add("publish", perf_counter() - t_pub0)
 
 
             # ----------------
@@ -333,15 +462,15 @@ def frame_producer(store: FrameBuffer, cap, platf, stop: Event):
 
             #print(type(frame), frame.dtype)
             #print(frame.shape)
-
+            frame_ts_ms = calculate_frame_ts(t0, monotonic())
             store.publish_frame(
-                frame = Frame(framed_id=frame_id,  capture_time=capture_ts, latest_frame=frame)
+                frame = Frame(framed_id=frame_id,  capture_time=frame_ts_ms, latest_frame=frame)
                 ) 
-            
             
             need_encode = store.should_encode()
             if need_encode:
                 encode_frame(frame, store.update)
+                
             
             if not threaded_run:
                 cv2.imshow("frame", frame)
@@ -356,6 +485,7 @@ def frame_producer(store: FrameBuffer, cap, platf, stop: Event):
 
 threaded_run = True
 if __name__ == "__main__":
+
     store = FrameBuffer()
     stop = Event()
 
@@ -371,14 +501,17 @@ if __name__ == "__main__":
             args=(store, cap, platf, stop), 
             daemon=False
         )
-        tcons = Thread(
+        tcons_dummy = Thread(
             target=latest_consumer,
             args = (store, stop),
             daemon=True
         )
 
+        #tcons_odap = Thread(target=run_detection_consumer, args=(store, stop))
+
         tprod.start()
-        tcons.start()
+        tcons_dummy.start()
+        #tcons_odap.start()
 
         try:
             while tprod.is_alive():
