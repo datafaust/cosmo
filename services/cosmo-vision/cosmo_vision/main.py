@@ -14,7 +14,7 @@ import mediapipe as mp
 from pathlib import Path
 
 
-from serve_http import make_preview_handler, start_preview_server
+from cosmo_vision.serve_http import make_preview_handler, start_preview_server
 
 THIS_DIR = Path(__file__).resolve().parent          # .../cosmo/randd
 REPO_ROOT = THIS_DIR.parent                         # .../cosmo
