@@ -275,6 +275,12 @@ if platf == "Linux":
     #cfg = cap.create_video_configuration(main={"size": (640, 480), "format": "BGR888"})
     cfg = cap.create_video_configuration(main={"size": (256, 256), "format": "RGB888"})
     cap.configure(cfg)
+    print("camera_configuration:", cap.camera_configuration())
+    for name in ("main", "lores", "raw"):
+        try:
+            print(name, cap.stream_configuration(name))
+        except Exception as e:
+            print(name, "not available:", e)
     cap.start()
 
 else:
