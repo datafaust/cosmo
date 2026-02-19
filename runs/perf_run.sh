@@ -3,14 +3,17 @@ set -euo pipefail
 
 # Usage:
 #   ./perf_run.sh <label> [app_cmd]
+#
 # Examples:
 #   ./perf_run.sh baseline0
-#   ./perf_run.sh baseline0 "python -m randd.vision_refactor_hz"
-#   ./perf_run.sh baseline0 "/full/path/to/python -m randd.vision_refactor_hz"
+#   ./perf_run.sh baseline0 "python vision_a.py"
+#   ./perf_run.sh baseline0 "/full/path/to/python vision_a.py"
 #
 # Optional env vars:
-#   DURATION_SEC=60 INTERVAL_SEC=1 TOP_INTERVAL_SEC=2 THERM_INTERVAL_SEC=2 RUNS_ROOT=/path
-#   PYTHON_BIN=/full/path/to/python  (overrides detected python)
+#   DURATION_SEC=60 INTERVAL_SEC=1 TOP_INTERVAL_SEC=2 THERM_INTERVAL_SEC=2
+#   RUNS_ROOT=/path/to/perf_runs
+#   PYTHON_BIN=/full/path/to/python
+#   OUT_DIR=/some/output/dir   (exported to the app; created if missing)
 
 LABEL=${1:-run}
 APP_CMD=${2:-""}
@@ -28,7 +31,7 @@ need_cmd() {
   }
 }
 
-# Tools (pidstat may not be installed yet; we'll check before starting loggers)
+# Required tools
 need_cmd top
 need_cmd vcgencmd
 
@@ -51,17 +54,22 @@ if [[ -z "${PYTHON_BIN}" ]]; then
   exit 1
 fi
 
-# Default command if not provided
+# Default command if not provided: run vision_a.py from repo root
 if [[ -z "$APP_CMD" ]]; then
-  APP_CMD="$PYTHON_BIN -m randd.basic_capture"
+  APP_CMD="$PYTHON_BIN vision_a.py"
 fi
 
-echo "Repo root:  $REPO_ROOT"
-echo "Run dir:    $RUN_DIR"
-echo "Label:      $LABEL"
-echo "Python bin: $PYTHON_BIN"
-echo "Command:    $APP_CMD"
-echo "Duration:   ${DURATION_SEC}s"
+# OUT_DIR: if not set, put outputs under this run directory
+OUT_DIR=${OUT_DIR:-"$RUN_DIR/out"}
+mkdir -p "$OUT_DIR"
+
+echo "Repo root:   $REPO_ROOT"
+echo "Run dir:     $RUN_DIR"
+echo "Out dir:     $OUT_DIR"
+echo "Label:       $LABEL"
+echo "Python bin:  $PYTHON_BIN"
+echo "Command:     $APP_CMD"
+echo "Duration:    ${DURATION_SEC}s"
 
 LOGGER_PIDS=()
 
@@ -79,14 +87,17 @@ cleanup() {
   wait 2>/dev/null || true
 
   echo "Done. Logs in: $RUN_DIR"
+  echo "App OUT_DIR:  $OUT_DIR"
 }
 trap cleanup EXIT INT TERM
 
-# Snapshot environment + python identity (so we can prove venv was used)
+# Snapshot environment + python identity (prove venv was used) + OUT_DIR
 {
   echo "=== date ==="; date
   echo "=== repo_root ==="; echo "$REPO_ROOT"
   echo "=== runs_root ==="; echo "$RUNS_ROOT"
+  echo "=== run_dir ==="; echo "$RUN_DIR"
+  echo "=== out_dir ==="; echo "$OUT_DIR"
   echo "=== uname ==="; uname -a
   echo "=== python ==="; "$PYTHON_BIN" -c "import sys; print(sys.executable); print(sys.version)"
   echo "=== sys.path (first 5) ==="; "$PYTHON_BIN" -c "import sys; print('\n'.join(sys.path[:5]))"
@@ -95,10 +106,11 @@ trap cleanup EXIT INT TERM
   echo "=== vcgencmd start ==="; vcgencmd measure_temp; vcgencmd get_throttled
 } > "$RUN_DIR/system_info.log" 2>&1
 
-# Start app FROM REPO_ROOT (critical for ./models paths), no login shell
+# Start app FROM REPO_ROOT (critical for ./models paths), export OUT_DIR
 # shellcheck disable=SC2090
 (
   cd "$REPO_ROOT"
+  export OUT_DIR="$OUT_DIR"
   exec bash -c "exec $APP_CMD"
 ) > >(tee "$RUN_DIR/app.log") 2>&1 &
 APP_PID=$!
@@ -106,7 +118,6 @@ echo "$APP_PID" > "$RUN_DIR/app.pid"
 
 # Helpful proof: what process is PID?
 ps -p "$APP_PID" -o pid=,comm=,args= > "$RUN_DIR/app_ps.log" 2>/dev/null || true
-echo "$APP_PID" > "$RUN_DIR/app.pid"
 
 sleep 1
 
