@@ -214,6 +214,10 @@ def frame_producer(store: FrameBuffer, cap, platf, stop: Event):
         if platf == "Linux":
             # do pi camera stuff
             frame = cap.capture_array()
+
+            need_encode = store.should_encode()
+            if need_encode:
+                encode_frame(frame, store.update)
         else:
             # use cv for windows/mac
             ok, frame = cap.read()
