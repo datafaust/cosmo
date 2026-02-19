@@ -381,7 +381,7 @@ if __name__ == "__main__":
             stop.set()
             tprod.join()
 
-        time.sleep(1.0)
+        sleep(1.0)
 
         #stop.set()
     else:
