@@ -507,11 +507,11 @@ if __name__ == "__main__":
             daemon=True
         )
 
-        #tcons_odap = Thread(target=run_detection_consumer, args=(store, stop))
+        tcons_odap = Thread(target=run_detection_consumer, args=(store, stop))
 
         tprod.start()
         tcons_dummy.start()
-        #tcons_odap.start()
+        tcons_odap.start()
 
         try:
             while tprod.is_alive():
