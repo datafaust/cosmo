@@ -262,6 +262,8 @@ if __name__ == "__main__":
             cap = Picamera2()
             cap.configure(cap.create_preview_configuration(main={"size": (640, 480), "format": "BGR888"}))
             cap.start()
+
+            
         else:
             cap = cv2.VideoCapture(0)
 
