@@ -12,16 +12,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer, HTTPServer
 from urllib.parse import urlparse
 import mediapipe as mp
 
+from pathlib import Path
 
-
+THIS_DIR = Path(__file__).resolve().parent          # .../cosmo/randd
+REPO_ROOT = THIS_DIR.parent                         # .../cosmo
+MODEL_PATH = REPO_ROOT / "models" / "ssd_mobilenet_v2.tflite"
+model_path = str(MODEL_PATH)
 
 
 DETECT_EVERY_N = 3
 
-model_path = "./models/ssd_mobilenet_v2.tflite"
 
 BaseOptions = mp.tasks.BaseOptions
 ObjectDetectorOptions = mp.tasks.vision.ObjectDetectorOptions
+
+
 VisionRunningMode = mp.tasks.vision.RunningMode
 
 options = ObjectDetectorOptions(
