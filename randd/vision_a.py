@@ -210,7 +210,7 @@ class Perf:
         self.n_frames = 0
         self.n_detect = 0
         self.n_encode = 0
-        self.t_start = time.perf_counter()
+        self.t_start = perf_counter()
 
     def add(self, k, dt_s):
         self.tot[k] += dt_s
