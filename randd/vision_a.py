@@ -316,6 +316,7 @@ class Perf:
     def __init__(self):
         self.tot = {
             "loop": 0.0,
+            "publish": 0.0,
             "capture": 0.0,
             "cvt_rgb": 0.0,
             "detect": 0.0,
@@ -412,7 +413,6 @@ def frame_producer(store: FrameBuffer, cap, platf, stop: Event):
     while not stop.is_set():    
         t_loop0 = perf_counter() 
         frame_id += 1
-        capture_ts = monotonic()
         
         # ----------------
         # CAPTURE timing
