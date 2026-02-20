@@ -16,3 +16,6 @@ requests
 paho-mqtt
 python-dotenv
 pyserial
+
+# facial recognition
+insightface
