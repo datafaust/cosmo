@@ -3,174 +3,33 @@
 import cv2
 import logging
 import platform
-from dataclasses import dataclass
-import numpy as np
-from matplotlib import pyplot as plt
-from threading import Lock, Event, Thread, Condition
+from threading import Event, Thread
 from collections import deque
 from time import monotonic, sleep, perf_counter
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer, HTTPServer
-from urllib.parse import urlparse
 import mediapipe as mp
-from .framebuffer import FrameBuffer, Frame, CosmoDetection, ObjBBOX
-
-from pathlib import Path
-
-
+import platform
+from .framebuffer import FrameBuffer, Frame
 from .serve_http import start_preview_server
-
-THIS_DIR = Path(__file__).resolve().parent          # .../cosmo/randd
-REPO_ROOT = THIS_DIR.parent                         # .../cosmo
-MODEL_PATH = REPO_ROOT / "models" / "ssd_mobilenet_v2.tflite"
-model_path = str(MODEL_PATH)
-
-
-BaseOptions = mp.tasks.BaseOptions
-ObjectDetectorOptions = mp.tasks.vision.ObjectDetectorOptions
-
-
-VisionRunningMode = mp.tasks.vision.RunningMode
-
-options = ObjectDetectorOptions(
-    base_options=BaseOptions(model_asset_path=model_path),
-    max_results=3,
-    running_mode=VisionRunningMode.VIDEO,
-    category_allowlist=["person", "cat", "stove", "refrigerator", "oven", "microwave"],
-)
+from .perf import Perf
+from .detect_worker import calculate_frame_ts, run_detection_consumer
 
 
 
 
-def draw_labels(frame, frame_dets):
-    for det in frame_dets:
-        cv2.rectangle(frame, (det.box.x1, det.box.y1), (det.box.x2, det.box.y2), (0, 255, 0), 2)
-        cv2.putText(
-            frame,
-            str(det.label),
-            (det.box.x1, det.box.y1),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1,
-            (0, 0, 0),
-            2,
-            cv2.LINE_AA,
-        )
-    return frame
-
-
-def make_detections(detector, frame_rgb, frame_ts_ms, enforce_conf_thresh=True, conf_thresh=0.5):
-    try:
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
-        detection_result = detector.detect_for_video(mp_image, frame_ts_ms)
-        dets = detection_result.detections or []
-        if enforce_conf_thresh:
-            dets = [d for d in dets if d.categories and d.categories[0].score >= conf_thresh]
-        return dets
-    except Exception:
-        log.exception("make_detections failed (frame_ts=%s)", frame_ts_ms)
-        return []
-
-
-def capture_detections(raw_detections, out: list[CosmoDetection]) -> None:
-    out.clear()
-    for det in raw_detections:
-        label = det.categories[0].category_name if det.categories else None
-        score = det.categories[0].score if det.categories else None
-
-        x1 = det.bounding_box.origin_x
-        y1 = det.bounding_box.origin_y
-        x2 = det.bounding_box.origin_x + det.bounding_box.width
-        y2 = det.bounding_box.origin_y + det.bounding_box.height
-
-        out.append(
-            CosmoDetection(label=label, score=score, box=ObjBBOX(int(x1), int(y1), int(x2), int(y2)))
-        )
-
-
-def calculate_frame_ts(start, end):
-    return int((end - start) * 1000)
-
-
-# detection consumer
-# 1. must accept a detector object (mediapipe or whatever)
-# 2. while loop or not stop runs detections
-def detection_consumer(store: FrameBuffer, stop: Event, detector):
-    frame_detections: list[CosmoDetection] = []
-    last = 0
-
-    # ---- perf window (detection thread) ----
-    det_n = 0
-    tot_cvt = 0.0
-    tot_inf = 0.0
-    tot_age = 0.0
-    win_t0 = perf_counter()
-
-    while not stop.is_set():
-        f, seq = store.wait_latest_frame(last, timeout=0.5)
-        if f is None:
-            continue
-        last = seq
-
-        t_now = perf_counter()
-        if f.capture_pc:
-            tot_age += (t_now - f.capture_pc)
-
-        # Pi camera is configured as RGB888 -> already RGB
-        if platf == "Linux":
-            frame_rgb = f.latest_frame
-        else:
-            t_cvt0 = perf_counter()
-            frame_rgb = cv2.cvtColor(f.latest_frame, cv2.COLOR_BGR2RGB)
-            tot_cvt += (perf_counter() - t_cvt0)
-
-        # make detections on f.latest_frame using the detector object
-        t_inf0 = perf_counter()
-        raw_detections = make_detections(detector, frame_rgb, f.capture_time)
-        tot_inf += (perf_counter() - t_inf0)
-
-        # take raw detections and capture the detections we care about
-        capture_detections(raw_detections, frame_detections)
-
-        det_n += 1
-        if det_n % LOG_EVERY_N == 0:
-            elapsed = perf_counter() - win_t0
-            fps = det_n / elapsed if elapsed > 0 else 0.0
-            avg_cvt_ms = (tot_cvt / det_n) * 1000.0
-            avg_inf_ms = (tot_inf / det_n) * 1000.0
-            avg_age_ms = (tot_age / det_n) * 1000.0
-            log.info(
-                "detperf fps=%.1f | cvt=%.2fms infer=%.2fms age=%.2fms (n=%d)",
-                fps, avg_cvt_ms, avg_inf_ms, avg_age_ms, det_n
-            )
-            det_n = 0
-            tot_cvt = 0.0
-            tot_inf = 0.0
-            tot_age = 0.0
-            win_t0 = perf_counter()
-
-
-def run_detection_consumer(store: FrameBuffer, stop: Event):
-    with mp.tasks.vision.ObjectDetector.create_from_options(options) as detector:
-        detection_consumer(store, stop, detector)
-
-
-### ------------------------------------------
-
+### --------------------------------------
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("vision")
-
 platf = platform.system()
 
 
 
-
-
-def latest_consumer(store: FrameBuffer, stop: Event):
-    last = 0
-    while not stop.is_set():
-        f, seq = store.wait_latest_frame(last, timeout=0.5)
-        if f is None:
-            continue
-        last = seq
+# def latest_consumer(store: FrameBuffer, stop: Event):
+#     last = 0
+#     while not stop.is_set():
+#         f, seq = store.wait_latest_frame(last, timeout=0.5)
+#         if f is None:
+#             continue
+#         last = seq
 
 
 def encode_frame(frame_bgr, publish):
@@ -179,76 +38,6 @@ def encode_frame(frame_bgr, publish):
         return
     publish(buf.tobytes())
 
-
-# performance ---------
-LOG_EVERY_N = 30
-class Perf:
-    __slots__ = ("tot", "n_frames", "n_detect", "n_encode", "t_start")
-
-    def __init__(self):
-        self.tot = {
-            "loop": 0.0,
-            "publish": 0.0,
-            "capture": 0.0,
-            "cvt_rgb": 0.0,
-            "detect": 0.0,
-            "overlay": 0.0,
-            "resize": 0.0,
-            "encode": 0.0,
-        }
-        self.n_frames = 0
-        self.n_detect = 0
-        self.n_encode = 0
-        self.t_start = perf_counter()
-
-    def add(self, k, dt_s):
-        self.tot[k] += dt_s
-
-    def maybe_log(self, frame_id):
-        if frame_id % LOG_EVERY_N != 0:
-            return
-
-        elapsed = perf_counter() - self.t_start
-        fps = self.n_frames / elapsed if elapsed > 0 else 0.0
-
-        def ms(x):  # seconds -> milliseconds
-            return 1000.0 * x
-
-        avg_loop = ms(self.tot["loop"] / max(1, self.n_frames))
-        avg_cap = ms(self.tot["capture"] / max(1, self.n_frames))
-        avg_overlay = ms(self.tot["overlay"] / max(1, self.n_frames))
-
-        avg_cvt = ms(self.tot["cvt_rgb"] / max(1, self.n_detect)) if self.n_detect else 0.0
-        avg_det = ms(self.tot["detect"] / max(1, self.n_detect)) if self.n_detect else 0.0
-
-        avg_resize = ms(self.tot["resize"] / max(1, self.n_encode)) if self.n_encode else 0.0
-        avg_enc = ms(self.tot["encode"] / max(1, self.n_encode)) if self.n_encode else 0.0
-
-        log.info(
-            "perf @frame=%d fps=%.1f | loop=%.2fms cap=%.2fms "
-            "| det[n=%d]=cvt=%.2fms infer=%.2fms "
-            "| enc[n=%d]=resize=%.2fms jpg=%.2fms "
-            "| overlay=%.2fms",
-            frame_id,
-            fps,
-            avg_loop,
-            avg_cap,
-            self.n_detect,
-            avg_cvt,
-            avg_det,
-            self.n_encode,
-            avg_resize,
-            avg_enc,
-            avg_overlay,
-        )
-
-        # reset window
-        for k in self.tot:
-            self.tot[k] = 0.0
-        self.n_frames = 0
-        self.n_detect = 0
-        self.n_encode = 0
-        self.t_start = perf_counter()
 
 
 # main run for now ----
@@ -314,11 +103,11 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
             # ----------------
             # CAPTURE timing
             # ----------------
-            t_cap0 = perf_counter()
+            #t_cap0 = perf_counter()
             # do pi camera stuff
             frame = read_frame()
             t_cap1 = perf_counter()
-            perf.add("capture", t_cap1 - t_cap0)
+            #perf.add("capture", t_cap1 - t_cap0)
 
             # ----------------
             # PUBLISH FRAME to store (for detection consumer and http server)
@@ -371,16 +160,16 @@ def main():
             args=(store, platf, stop),
             daemon=False
         )
-        tcons_dummy = Thread(
-            target=latest_consumer,
-            args=(store, stop),
-            daemon=True
-        )
+        # tcons_dummy = Thread(
+        #     target=latest_consumer,
+        #     args=(store, stop),
+        #     daemon=True
+        # )
 
-        tcons_odap = Thread(target=run_detection_consumer, args=(store, stop))
+        tcons_odap = Thread(target=run_detection_consumer, args=(store, stop, platf), daemon=True)
 
         tprod.start()
-        tcons_dummy.start()
+        #tcons_dummy.start()
         tcons_odap.start()
 
         try:
