@@ -1,3 +1,4 @@
+# cosmo-vision/cosmo_vision/serve_http.py
 from .framebuffer import FrameBuffer
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
