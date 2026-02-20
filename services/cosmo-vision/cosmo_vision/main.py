@@ -10,11 +10,12 @@ from time import monotonic, sleep, perf_counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer, HTTPServer
 from urllib.parse import urlparse
 import mediapipe as mp
+from .framebuffer import FrameBuffer, Frame, CosmoDetection, ObjBBOX
 
 from pathlib import Path
 
 
-from cosmo_vision.serve_http import make_preview_handler, start_preview_server
+from .serve_http import start_preview_server
 
 THIS_DIR = Path(__file__).resolve().parent          # .../cosmo/randd
 REPO_ROOT = THIS_DIR.parent                         # .../cosmo
@@ -35,89 +36,7 @@ options = ObjectDetectorOptions(
     category_allowlist=["person", "cat", "stove", "refrigerator", "oven", "microwave"],
 )
 
-@dataclass
-class Frame:
-    framed_id: int = 0
-    capture_time: float = 0.0
-    capture_pc: float = 0.0   # perf_counter timestamp right after capture
-    latest_frame: np.ndarray = None
 
-
-class FrameBuffer:
-    def __init__(self, max_size=3):
-        self._lock = Lock()
-        self.cond = Condition(self._lock)
-        self.frame_cond = Condition(self._lock)
-        self._frames = deque(maxlen=max_size)
-        self.frame_seq = 0
-        self.max_size = max_size
-        self.jpg = None
-        self.seq = 0
-        self.watchers = 0
-        self.last_access = monotonic()
-
-    def publish_frame(self, frame: Frame):
-        with self.frame_cond:
-            self._frames.append(frame)
-            self.frame_seq += 1
-            self.frame_cond.notify_all()
-
-    def read_latest_frame(self):
-        with self.frame_cond:
-            if self._frames:
-                return self._frames[-1]
-
-    def wait_latest_frame(self, last_seq: int, timeout=1.0):
-        with self.frame_cond:
-            if self.frame_seq == last_seq:
-                self.frame_cond.wait(timeout=timeout)
-            if self.frame_seq == last_seq:
-                return None, last_seq  # no new frame
-            return (self._frames[-1] if self._frames else None), self.frame_seq
-
-    # http server related methods ------
-    def touch(self):
-        with self.cond:
-            self.last_access = monotonic()
-
-    def should_encode(self, idle_seconds=2.0):
-        now = monotonic()
-        with self.cond:
-            return (self.watchers > 0) or ((now - self.last_access) < idle_seconds)
-
-    def add_watcher(self, delta):
-        with self.cond:
-            self.watchers = max(0, self.watchers + delta)
-            self.last_access = monotonic()
-            self.cond.notify_all()
-            return self.watchers
-
-    def update(self, jpg_bytes):
-        with self.cond:
-            self.jpg = jpg_bytes
-            self.seq += 1
-            self.cond.notify_all()
-
-    def wait_for_new(self, last_seq, timeout=2.0):
-        with self.cond:
-            while self.seq == last_seq:
-                self.cond.wait(timeout=timeout)
-            return self.jpg, self.seq
-
-
-@dataclass(frozen=True, slots=True)
-class ObjBBOX:
-    x1: int
-    y1: int
-    x2: int
-    y2: int
-
-
-@dataclass(frozen=True, slots=True)
-class CosmoDetection:
-    label: str
-    score: float
-    box: ObjBBOX
 
 
 def draw_labels(frame, frame_dets):
@@ -238,13 +157,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("vision")
 
 platf = platform.system()
-if platf == "Linux":
-    host = "0.0.0.0"
-else:
-    host = "127.0.0.1"
-port = 8000
 
-HTTP_SERVER = False
 
 
 
@@ -341,38 +254,67 @@ if platf == "Linux":
     from picamera2 import Picamera2
 
 
-# initiate video stream based on os
+def make_camera_capture(platf):
+    if platf == "Linux":
+        cap = Picamera2()
+        cfg = cap.create_video_configuration(
+            main={"size": (640, 360), "format": "RGB888"},
+            raw=None,
+            controls={"FrameDurationLimits": (100000, 100000)}  # 10 fps
+        )
+        cap.configure(cfg)
+        cap.start()
+
+        def read_frame():
+            return cap.capture_array()   # returns an RGB array
+
+        def close():
+            cap.stop()
+
+        return cap, read_frame, close
+
+    else:
+        cap = cv2.VideoCapture(0)
+
+        def read_frame():
+            ok, frame = cap.read()       # returns BGR frame
+            if not ok:
+                raise RuntimeError("Failed to read from camera")
+            return frame
+
+        def close():
+            cap.release()
+
+        return cap, read_frame, close
+
+
+
 if platf == "Linux":
-    cap = Picamera2()
-    cfg = cap.create_video_configuration(
-        main={"size": (640, 360), "format": "RGB888"},
-        raw=None,
-        controls={"FrameDurationLimits": (100000, 100000)}  # 10 fps
-    )
-    cap.configure(cfg)
-    cap.start()
-
-    print("camera_configuration:", cap.camera_configuration())
+    host = "0.0.0.0"
 else:
-    cap = cv2.VideoCapture(0)
+    host = "127.0.0.1"
+port = 8000
+
+HTTP_SERVER = False
 
 
-def frame_producer(store: FrameBuffer, cap, platf, stop: Event):
+def frame_producer(store: FrameBuffer, platf, stop: Event):
     frame_id = 0
     perf = Perf()
     t0 = monotonic()
+    cap, read_frame, close = make_camera_capture(platf)
+    try:
+            
+        while not stop.is_set():
+            t_loop0 = perf_counter()
+            frame_id += 1
 
-    while not stop.is_set():
-        t_loop0 = perf_counter()
-        frame_id += 1
-
-        # ----------------
-        # CAPTURE timing
-        # ----------------
-        t_cap0 = perf_counter()
-        if platf == "Linux":
+            # ----------------
+            # CAPTURE timing
+            # ----------------
+            t_cap0 = perf_counter()
             # do pi camera stuff
-            frame = cap.capture_array()
+            frame = read_frame()
             t_cap1 = perf_counter()
             perf.add("capture", t_cap1 - t_cap0)
 
@@ -407,34 +349,15 @@ def frame_producer(store: FrameBuffer, cap, platf, stop: Event):
             perf.n_frames += 1
             perf.add("loop", perf_counter() - t_loop0)
             perf.maybe_log(frame_id)
-        else:
-            # use cv for windows/mac
-            ok, frame = cap.read()
-            if not ok: break
-
-            frame_ts_ms = calculate_frame_ts(t0, monotonic())
-            store.publish_frame(
-                frame=Frame(framed_id=frame_id, capture_time=frame_ts_ms, latest_frame=frame)
-            )
-
-            need_encode = store.should_encode()
-            if need_encode:
-                encode_frame(frame, store.update)
-
-            if not threaded_run:
-                cv2.imshow("frame", frame)
-                if cv2.waitKey(1) == 27:
-                    break
-
-    cap.release()
-    cv2.destroyAllWindows()
+    finally:
+        close()
 
 
 threaded_run = True
-if __name__ == "__main__":
-
+def main():
     store = FrameBuffer()
     stop = Event()
+
 
     if HTTP_SERVER:
         start_preview_server(framebuf=store, host=host, port=port)
@@ -443,7 +366,7 @@ if __name__ == "__main__":
 
         tprod = Thread(
             target=frame_producer,
-            args=(store, cap, platf, stop),
+            args=(store, platf, stop),
             daemon=False
         )
         tcons_dummy = Thread(
@@ -470,3 +393,9 @@ if __name__ == "__main__":
 
     else:
         start_preview_server(store, host, port).serve_forever()
+
+
+
+if __name__ == "__main__":
+    main()
+    
