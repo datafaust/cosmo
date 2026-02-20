@@ -145,6 +145,9 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
 
 
 threaded_run = True
+OBJECT_DETECTION = False
+
+
 def main():
     store = FrameBuffer()
     stop = Event()
@@ -166,11 +169,15 @@ def main():
         #     daemon=True
         # )
 
-        tcons_odap = Thread(target=run_detection_consumer, args=(store, stop, platf), daemon=True)
+        if OBJECT_DETECTION:
+            tcons_odap = Thread(target=run_detection_consumer, args=(store, stop, platf), daemon=True)
+
 
         tprod.start()
         #tcons_dummy.start()
-        tcons_odap.start()
+        
+        if OBJECT_DETECTION:
+            tcons_odap.start()
 
         try:
             while tprod.is_alive():

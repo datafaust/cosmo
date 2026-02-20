@@ -9,7 +9,9 @@ numpy
 Pillow
 
 # Vision
-mediapipe
+#mediapipe
+mediapipe>=0.10.18,<1
+opencv-python-headless>=4.9,<5
 
 # HTTP + MQTT + env
 requests
