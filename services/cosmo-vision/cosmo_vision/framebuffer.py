@@ -12,6 +12,7 @@ class Frame:
     capture_time: float = 0.0
     capture_pc: float = 0.0   # perf_counter timestamp right after capture
     latest_frame: np.ndarray = None
+    jpg_bytes: bytes = None   
 
 class FrameBuffer:
     def __init__(self, max_size=3):
