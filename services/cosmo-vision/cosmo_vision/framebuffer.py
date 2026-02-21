@@ -21,8 +21,11 @@ class FrameBuffer:
         self._frames = deque(maxlen=max_size)
         self.frame_seq = 0
         self.max_size = max_size
+        # latest JPEG (preview / remote payload)
         self.jpg = None
         self.seq = 0
+        self.jpg_src_frame_seq = 0
+
         self.watchers = 0
         self.last_access = monotonic()
 
@@ -30,7 +33,9 @@ class FrameBuffer:
         with self.frame_cond:
             self._frames.append(frame)
             self.frame_seq += 1
+            seq = self.frame_seq
             self.frame_cond.notify_all()
+            return seq 
 
     def read_latest_frame(self):
         with self.frame_cond:
@@ -62,10 +67,11 @@ class FrameBuffer:
             self.cond.notify_all()
             return self.watchers
 
-    def update(self, jpg_bytes):
+    def update_jpeg(self, jpg_bytes: bytes, *, src_frame_seq: int = 0):
         with self.cond:
             self.jpg = jpg_bytes
             self.seq += 1
+            self.jpg_src_frame_seq = int(src_frame_seq)
             self.cond.notify_all()
 
     def wait_for_new(self, last_seq, timeout=2.0):
@@ -88,3 +94,4 @@ class CosmoDetection:
     label: str
     score: float
     box: ObjBBOX
+

@@ -1,3 +1,5 @@
+# CURRENT SERVER CODE (with object detection toggle and cleanup)
+
 import io
 import os
 import sqlite3

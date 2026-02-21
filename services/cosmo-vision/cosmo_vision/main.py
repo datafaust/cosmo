@@ -12,7 +12,8 @@ from .framebuffer import FrameBuffer, Frame
 from .serve_http import start_preview_server
 from .perf import Perf
 from .detect_worker import calculate_frame_ts, run_detection_consumer
-
+from typing import Callable, Optional
+import numpy as np
 
 
 
@@ -38,6 +39,24 @@ def encode_frame(frame_bgr, publish):
         return
     publish(buf.tobytes())
 
+# encode np array to jpeg for remote payload
+def encode_frame_jpeg(frame_bgr: np.ndarray, publish: Callable[[bytes], None], quality: int = 80) -> Optional[bytes]:
+    if frame_bgr is None:
+        return None
+
+    # OpenCV prefers contiguous uint8
+    if frame_bgr.dtype != np.uint8:
+        frame_bgr = frame_bgr.astype(np.uint8, copy=False)
+    if not frame_bgr.flags["C_CONTIGUOUS"]:
+        frame_bgr = np.ascontiguousarray(frame_bgr)
+
+    ok, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    if not ok:
+        return None
+
+    jpg = buf.tobytes()
+    publish(jpg)
+    return jpg
 
 
 # main run for now ----
@@ -49,7 +68,7 @@ def make_camera_capture(platf):
     if platf == "Linux":
         cap = Picamera2()
         cfg = cap.create_video_configuration(
-            main={"size": (640, 360), "format": "RGB888"},
+            main={"size": (640, 360), "format": "BGR888"},
             raw=None,
             controls={"FrameDurationLimits": (100000, 100000)}  # 10 fps
         )
@@ -57,7 +76,8 @@ def make_camera_capture(platf):
         cap.start()
 
         def read_frame():
-            return cap.capture_array()   # returns an RGB array
+            return cap.capture_array()   # returns an BGR array
+            
 
         def close():
             cap.stop()
@@ -106,15 +126,16 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
             #t_cap0 = perf_counter()
             # do pi camera stuff
             frame = read_frame()
+
             t_cap1 = perf_counter()
             #perf.add("capture", t_cap1 - t_cap0)
 
             # ----------------
-            # PUBLISH FRAME to store (for detection consumer and http server)
+            # PUBLISH FRAME to store as np array and also jpeg (for detection consumer and http server)
             # ----------------
             frame_ts_ms = calculate_frame_ts(t0, monotonic())
             t_pub0 = perf_counter()
-            store.publish_frame(
+            seq = store.publish_frame(
                 frame=Frame(
                     framed_id=frame_id,
                     capture_time=frame_ts_ms,
@@ -122,17 +143,20 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
                     latest_frame=frame,
                 )
             )
+
+            #encode_frame_jpeg(frame, lambda jpg: store.update_jpeg(jpg, src_frame_seq=seq), quality=80)
             perf.add("publish", perf_counter() - t_pub0)
 
             # ----------------
             # ENCODE timing (preview server)
             # ----------------
-            need_encode = store.should_encode()
-            if need_encode:
-                t_enc0 = perf_counter()
-                encode_frame(frame, store.update)
-                perf.add("encode", perf_counter() - t_enc0)
-                perf.n_encode += 1
+            # need_encode = store.should_encode()
+            
+            # if need_encode:
+            #     t_enc0 = perf_counter()
+            #     encode_frame(frame, store.update)
+            #     perf.add("encode", perf_counter() - t_enc0)
+            #     perf.n_encode += 1
 
             # ----------------
             # LOOP timing + FPS window logging
@@ -197,3 +221,12 @@ def main():
 if __name__ == "__main__":
     main()
     
+
+
+
+# 3 frames get captured as array
+# latest frame is captured as well
+
+# object detection defaults to remote
+# detector is always on when on
+# inside detector if remote is on 

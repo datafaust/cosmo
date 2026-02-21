@@ -147,6 +147,7 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf):
         if not pacer.wait(stop):
             break
 
+        # -------- IF REMOTE FRAME MUST BE JPEG TO TRANSMIT ------
         f, seq = store.wait_latest_frame(last, timeout=0.5)
         if f is None:
             continue
@@ -164,6 +165,7 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf):
             frame_rgb = cv2.cvtColor(f.latest_frame, cv2.COLOR_BGR2RGB)
             tot_cvt += (perf_counter() - t_cvt0)
 
+        ##------ TODO: HERE IS WHERE REMOTE WILL DEFAULT AND LOCAL IS BACKUP --------------
         # make detections on f.latest_frame using the detector object
         t_inf0 = perf_counter()
         raw_detections = make_detections(detector, frame_rgb, f.capture_time)
@@ -188,6 +190,8 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf):
             tot_inf = 0.0
             tot_age = 0.0
             win_t0 = perf_counter()
+
+        ##### ------------------REMOTE OR LOCAL -------------------------------------------
 
 
 def run_detection_consumer(store: FrameBuffer, stop: Event, platf: str):
