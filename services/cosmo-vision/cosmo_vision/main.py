@@ -40,23 +40,11 @@ def encode_frame(frame_bgr, publish):
     publish(buf.tobytes())
 
 # encode np array to jpeg for remote payload
-def encode_frame_jpeg(frame_bgr: np.ndarray, publish: Callable[[bytes], None], quality: int = 80) -> Optional[bytes]:
+def encode_jpeg(frame_bgr: np.ndarray, quality: int = 80) -> Optional[bytes]:
     if frame_bgr is None:
         return None
-
-    # OpenCV prefers contiguous uint8
-    if frame_bgr.dtype != np.uint8:
-        frame_bgr = frame_bgr.astype(np.uint8, copy=False)
-    if not frame_bgr.flags["C_CONTIGUOUS"]:
-        frame_bgr = np.ascontiguousarray(frame_bgr)
-
     ok, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
-    if not ok:
-        return None
-
-    jpg = buf.tobytes()
-    publish(jpg)
-    return jpg
+    return buf.tobytes() if ok else None
 
 
 # main run for now ----
@@ -114,53 +102,34 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
     perf = Perf()
     t0 = monotonic()
     cap, read_frame, close = make_camera_capture(platf)
+
     try:
-            
         while not stop.is_set():
             t_loop0 = perf_counter()
             frame_id += 1
 
-            # ----------------
-            # CAPTURE timing
-            # ----------------
-            #t_cap0 = perf_counter()
-            # do pi camera stuff
             frame = read_frame()
-
             t_cap1 = perf_counter()
-            #perf.add("capture", t_cap1 - t_cap0)
 
-            # ----------------
-            # PUBLISH FRAME to store as np array and also jpeg (for detection consumer and http server)
-            # ----------------
             frame_ts_ms = calculate_frame_ts(t0, monotonic())
+
+            # Always encode (remote needs it)
+            t_enc0 = perf_counter()
+            jpg = encode_jpeg(frame, quality=80)
+            perf.add("encode", perf_counter() - t_enc0)
+
             t_pub0 = perf_counter()
-            seq = store.publish_frame(
-                frame=Frame(
+            store.publish_frame(
+                Frame(
                     framed_id=frame_id,
                     capture_time=frame_ts_ms,
                     capture_pc=t_cap1,
                     latest_frame=frame,
+                    jpg_bytes=jpg,
                 )
             )
-
-            encode_frame_jpeg(frame, lambda jpg: store.update_jpeg(jpg, src_frame_seq=seq), quality=80)
             perf.add("publish", perf_counter() - t_pub0)
 
-            # ----------------
-            # ENCODE timing (preview server)
-            # ----------------
-            # need_encode = store.should_encode()
-            
-            # if need_encode:
-            #     t_enc0 = perf_counter()
-            #     encode_frame(frame, store.update)
-            #     perf.add("encode", perf_counter() - t_enc0)
-            #     perf.n_encode += 1
-
-            # ----------------
-            # LOOP timing + FPS window logging
-            # ----------------
             perf.n_frames += 1
             perf.add("loop", perf_counter() - t_loop0)
             perf.maybe_log(frame_id)
