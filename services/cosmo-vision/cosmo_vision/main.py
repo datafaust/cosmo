@@ -58,7 +58,8 @@ def make_camera_capture(platf):
         cfg = cap.create_video_configuration(
             main={"size": (640, 360), "format": "BGR888"},
             raw=None,
-            controls={"FrameDurationLimits": (100000, 100000)}  # 10 fps
+            #controls={"FrameDurationLimits": (100000, 100000)}  # 10 fps
+            controls={"FrameDurationLimits": (33333, 40000)}  # allow 25–30 fps range
         )
         cap.configure(cfg)
         cap.start()

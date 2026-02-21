@@ -50,6 +50,13 @@ class FrameBuffer:
             if self.frame_seq == last_seq:
                 return None, last_seq  # no new frame
             return (self._frames[-1] if self._frames else None), self.frame_seq
+        
+    def read_latest_jpeg(self):
+        with self.frame_cond:
+            if not self._frames:
+                return None, self.frame_seq
+            f = self._frames[-1]
+            return f.jpg_bytes, self.frame_seq
 
     # http server related methods ------
     def touch(self):
