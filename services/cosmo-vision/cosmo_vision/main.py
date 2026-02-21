@@ -144,7 +144,7 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
                 )
             )
 
-            #encode_frame_jpeg(frame, lambda jpg: store.update_jpeg(jpg, src_frame_seq=seq), quality=80)
+            encode_frame_jpeg(frame, lambda jpg: store.update_jpeg(jpg, src_frame_seq=seq), quality=80)
             perf.add("publish", perf_counter() - t_pub0)
 
             # ----------------
