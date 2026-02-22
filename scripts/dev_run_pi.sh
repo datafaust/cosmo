@@ -17,7 +17,7 @@ echo "[dev] Repo root: ${ROOT}"
 : "${START_HUD:=1}"
 
 # Optional vision preview flags (env-controlled)
-: "${VISION_PREVIEW:=1}"               # 1 to enable
+: "${VISION_PREVIEW:=0}"               # 1 to enable
 : "${VISION_PREVIEW_PORT:=8080}"       # if preview enabled
 : "${VISION_PREVIEW_HOST:=0.0.0.0}"    # if preview enabled
 
