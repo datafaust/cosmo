@@ -2,6 +2,10 @@
 # perf_capture.sh — minimalist performance logger (Pi-friendly)
 set -euo pipefail
 
+# Avoid locale warnings + locale-dependent tr behavior on some Pi installs
+export LC_ALL=C
+export LANG=C
+
 DURATION=60
 INTERVAL=1
 TITLE="perf"
@@ -41,7 +45,8 @@ done
 mkdir -p "$OUTDIR"
 
 ts="$(date +%Y%m%d_%H%M%S)"
-safe_title="$(echo "$TITLE" | tr ' /:' '___' | tr -cd '[:alnum:]_-.')"
+# Put '-' at the end to prevent "reverse collating sequence" warnings in tr
+safe_title="$(printf '%s' "$TITLE" | tr ' /:' '___' | tr -cd '[:alnum:]_.-')"
 LOGFILE="${OUTDIR}/${safe_title}_${ts}.txt"
 
 # --- helpers ---
@@ -151,7 +156,6 @@ throttle_info() {
   echo "-------------------"
 } > "$LOGFILE"
 
-# Ensure we always write an end marker
 cleanup() {
   {
     echo "-------------------"
