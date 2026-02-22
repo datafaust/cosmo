@@ -1,173 +1,183 @@
 #!/usr/bin/env bash
+# perf_capture.sh — minimalist performance logger (Pi-friendly)
 set -euo pipefail
-
-# Keep output stable even if locale isn't configured
-export LC_ALL=C
-export LANG=C
 
 DURATION=60
 INTERVAL=1
-OUTDIR=""
+TITLE="perf"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OUTDIR="$SCRIPT_DIR"
 
 usage() {
   cat <<'EOF'
 Usage:
-  ./perf_alone.sh --duration SECONDS [--interval SECONDS] [--outdir DIR]
+  ./perf_capture.sh [-d SECONDS] [-i SECONDS] [-o OUTDIR] [-t TITLE]
+
+Defaults:
+  duration: 60s
+  interval: 1s
+  outdir:   directory where this script lives
+  title:    perf
 
 Examples:
-  ./perf_alone.sh --duration 60
-  ./perf_alone.sh --duration 120 --interval 2
-  ./perf_alone.sh --duration 60 --outdir /tmp
+  ./perf_capture.sh
+  ./perf_capture.sh -d 120 -o ./logs -t cosmo_vision_run
+  ./perf_capture.sh --duration 90 --interval 0.5 --title nav_test
 EOF
 }
 
+# --- args ---
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --duration) DURATION="${2:-}"; shift 2 ;;
-    --interval) INTERVAL="${2:-}"; shift 2 ;;
-    --outdir)   OUTDIR="${2:-}"; shift 2 ;;
-    -h|--help)  usage; exit 0 ;;
+    -d|--duration)  DURATION="${2:?missing seconds}"; shift 2 ;;
+    -i|--interval)  INTERVAL="${2:?missing seconds}"; shift 2 ;;
+    -o|--outdir)    OUTDIR="${2:?missing path}"; shift 2 ;;
+    -t|--title)     TITLE="${2:?missing title}"; shift 2 ;;
+    -h|--help)      usage; exit 0 ;;
     *) echo "Unknown arg: $1"; usage; exit 1 ;;
   esac
 done
 
-if [[ -z "$OUTDIR" ]]; then
-  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  OUTDIR="$SCRIPT_DIR"
-fi
 mkdir -p "$OUTDIR"
 
-if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || ! [[ "$INTERVAL" =~ ^[0-9]+$ ]] || [[ "$INTERVAL" -le 0 ]]; then
-  echo "Error: --duration and --interval must be positive integers"
-  exit 1
-fi
+ts="$(date +%Y%m%d_%H%M%S)"
+safe_title="$(echo "$TITLE" | tr ' /:' '___' | tr -cd '[:alnum:]_-.')"
+LOGFILE="${OUTDIR}/${safe_title}_${ts}.txt"
 
-ts_file="$(date +%Y%m%d_%H%M%S)"
-OUTFILE="$OUTDIR/system_perf_${ts_file}.txt"
-
-have_cmd() { command -v "$1" >/dev/null 2>&1; }
-
-# ---- CPU utilization from /proc/stat (no mpstat needed) ----
-cpu_read_total_idle() {
-  # returns: "<total> <idle>"
-  # cpu  user nice system idle iowait irq softirq steal guest guest_nice
-  read -r _ user nice system idle iowait irq softirq steal guest guest_nice < /proc/stat
+# --- helpers ---
+read_cpu_counters() {
+  # /proc/stat: cpu user nice system idle iowait irq softirq steal ...
+  read -r _ user nice system idle iowait irq softirq steal _rest < /proc/stat
   local idle_all=$((idle + iowait))
-  local non_idle=$((user + nice + system + irq + softirq + steal))
-  local total=$((idle_all + non_idle))
+  local total=$((user + nice + system + idle + iowait + irq + softirq + steal))
   echo "$total $idle_all"
 }
 
-# ---- Network totals from /proc/net/dev ----
-net_read_totals() {
-  # returns "<rx_bytes> <tx_bytes>" summed over non-loopback interfaces
-  awk -F'[: ]+' '
-    NR>2 && $2!="lo" {
-      rx += $3; tx += $11
-    }
-    END { printf "%d %d\n", rx, tx }
-  ' /proc/net/dev
-}
-
-# ---- Mem summary from /proc/meminfo ----
-mem_summary() {
-  # Try to compute used = MemTotal - MemAvailable (closest to "real used")
-  local mt ma
-  mt=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
-  ma=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
-  if [[ -n "${mt:-}" && -n "${ma:-}" ]]; then
-    local used=$((mt - ma))
-    # Values are in kB
-    printf "MemTotal=%d kB  MemAvailable=%d kB  MemUsed~=%d kB\n" "$mt" "$ma" "$used"
-  else
-    # fallback
-    head -n 5 /proc/meminfo
-  fi
-}
-
-# ---- Header ----
-{
-  echo "=== SYSTEM PERF CAPTURE START ==="
-  echo "started_at: $(date -Is)"
-  echo "host: $(hostname || true)"
-  echo "uname: $(uname -a || true)"
-  echo "duration_s: $DURATION"
-  echo "interval_s: $INTERVAL"
-  echo "outdir: $OUTDIR"
-  echo "outfile: $OUTFILE"
-  echo
-  echo "--- One-time snapshots ---"
-  echo "[df -h]"
-  df -h 2>/dev/null || true
-  echo
-  if have_cmd ip; then
-    echo "[ip -brief addr]"
-    ip -brief addr 2>/dev/null || true
-    echo
-  fi
-  echo "=== BEGIN SAMPLES ==="
-  echo
-} >>"$OUTFILE"
-
-start_epoch="$(date +%s)"
-end_epoch=$((start_epoch + DURATION))
-sample_i=0
-
-read -r prev_total prev_idle < <(cpu_read_total_idle)
-read -r prev_rx prev_tx < <(net_read_totals)
-
-while [[ "$(date +%s)" -lt "$end_epoch" ]]; do
-  sample_i=$((sample_i + 1))
-  now_iso="$(date -Is)"
-  now_epoch="$(date +%s)"
-  elapsed=$((now_epoch - start_epoch))
-
-  read -r cur_total cur_idle < <(cpu_read_total_idle)
-  dt_total=$((cur_total - prev_total))
-  dt_idle=$((cur_idle - prev_idle))
-  cpu_pct="NA"
-  if [[ "$dt_total" -gt 0 ]]; then
-    # integer percent
-    cpu_pct=$(( (100 * (dt_total - dt_idle)) / dt_total ))
-  fi
-  prev_total="$cur_total"
-  prev_idle="$cur_idle"
-
-  read -r cur_rx cur_tx < <(net_read_totals)
-  drx=$((cur_rx - prev_rx))
-  dtx=$((cur_tx - prev_tx))
-  prev_rx="$cur_rx"
-  prev_tx="$cur_tx"
-
-  {
-    echo "=== sample=$sample_i t=${elapsed}s at=${now_iso} ==="
-    echo "uptime: $(uptime || true)"
-    [[ -r /proc/loadavg ]] && echo "loadavg: $(cat /proc/loadavg)"
-    echo "cpu_util~: ${cpu_pct}% (from /proc/stat deltas over ~${INTERVAL}s)"
-    echo "[mem]"
-    mem_summary
-
-    if have_cmd vcgencmd; then
-      echo "[pi]"
-      vcgencmd measure_temp 2>/dev/null || true
-      vcgencmd get_throttled 2>/dev/null || true
-    fi
-
-    echo "[net] delta over ~${INTERVAL}s: rx_bytes=${drx} tx_bytes=${dtx} (totals rx=${cur_rx} tx=${cur_tx})"
-
-    echo "[top procs by %CPU]"
-    # ps is cheap and gives you the top CPU consumers
-    ps -eo pid,ppid,etime,%cpu,%mem,rss,comm,args --sort=-%cpu 2>/dev/null | head -n 15 || true
-
-    echo
-  } >>"$OUTFILE"
-
+cpu_usage_pct() {
+  # computes CPU usage over INTERVAL via delta of /proc/stat counters
+  local t1 i1 t2 i2 dt di
+  read -r t1 i1 < <(read_cpu_counters)
   sleep "$INTERVAL"
+  read -r t2 i2 < <(read_cpu_counters)
+  dt=$((t2 - t1))
+  di=$((i2 - i1))
+  if (( dt <= 0 )); then
+    echo "0.0"
+  else
+    awk -v dt="$dt" -v di="$di" 'BEGIN{printf "%.1f", (100.0*(dt-di))/dt}'
+  fi
+}
+
+get_temp_c() {
+  if command -v vcgencmd >/dev/null 2>&1; then
+    vcgencmd measure_temp 2>/dev/null | sed -E "s/^temp=([0-9.]+).*/\1/"
+  elif [[ -r /sys/class/thermal/thermal_zone0/temp ]]; then
+    awk '{printf "%.1f", $1/1000}' /sys/class/thermal/thermal_zone0/temp
+  else
+    echo "NA"
+  fi
+}
+
+get_freq_mhz() {
+  local f=""
+  if [[ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq ]]; then
+    f="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || true)"
+  fi
+  if [[ -n "${f:-}" ]]; then
+    awk -v khz="$f" 'BEGIN{printf "%.0f", khz/1000}'
+  else
+    echo "NA"
+  fi
+}
+
+mem_used_mb() {
+  # used = MemTotal - MemAvailable (kB -> MB)
+  awk '
+    /MemTotal/ {t=$2}
+    /MemAvailable/ {a=$2}
+    END{
+      if (t>0 && a>0) printf "%.0f", (t-a)/1024;
+      else printf "NA"
+    }' /proc/meminfo
+}
+
+mem_total_mb() {
+  awk '/MemTotal/ {printf "%.0f", $2/1024}' /proc/meminfo
+}
+
+swap_used_mb() {
+  awk '
+    /SwapTotal/ {t=$2}
+    /SwapFree/ {f=$2}
+    END{
+      if (t>0) printf "%.0f", (t-f)/1024;
+      else printf "0"
+    }' /proc/meminfo
+}
+
+swap_total_mb() {
+  awk '/SwapTotal/ {printf "%.0f", $2/1024}' /proc/meminfo
+}
+
+throttle_info() {
+  if command -v vcgencmd >/dev/null 2>&1; then
+    vcgencmd get_throttled 2>/dev/null || true
+  else
+    echo "throttled=NA"
+  fi
+}
+
+# --- header ---
+{
+  echo "==== PERF CAPTURE ===="
+  echo "title:      $TITLE"
+  echo "start:      $(date -Is)"
+  echo "duration:   ${DURATION}s"
+  echo "interval:   ${INTERVAL}s"
+  echo "host:       $(hostname)"
+  echo "kernel:     $(uname -a)"
+  echo "uptime:     $(uptime)"
+  [[ -r /etc/os-release ]] && { echo; echo "---- /etc/os-release ----"; cat /etc/os-release; }
+  echo
+  echo "---- baseline (df/free) ----"
+  df -h / 2>/dev/null || true
+  free -h 2>/dev/null || true
+  echo
+  echo "---- throttling ----"
+  throttle_info
+  echo
+  echo "---- columns ----"
+  echo "time_iso | cpu_pct | load1 load5 load15 | mem_used/total_MB | swap_used/total_MB | temp_C | freq_MHz"
+  echo "-------------------"
+} > "$LOGFILE"
+
+# Ensure we always write an end marker
+cleanup() {
+  {
+    echo "-------------------"
+    echo "end: $(date -Is)"
+    echo
+    echo "---- top (cpu) ----"
+    ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 15 2>/dev/null || true
+    echo
+    echo "---- top (mem) ----"
+    ps -eo pid,comm,%mem,%cpu --sort=-%mem | head -n 15 2>/dev/null || true
+  } >> "$LOGFILE"
+}
+trap cleanup EXIT
+
+# --- sampling loop ---
+end_epoch=$(( $(date +%s) + DURATION ))
+while (( $(date +%s) < end_epoch )); do
+  # cpu_usage_pct sleeps INTERVAL seconds internally, so loop naturally advances by INTERVAL
+  cpu="$(cpu_usage_pct)"
+  load="$(awk '{print $1" "$2" "$3}' /proc/loadavg)"
+  mu="$(mem_used_mb)"; mt="$(mem_total_mb)"
+  su="$(swap_used_mb)"; st="$(swap_total_mb)"
+  temp="$(get_temp_c)"
+  freq="$(get_freq_mhz)"
+  printf "%s | %s | %s | %s/%s | %s/%s | %s | %s\n" \
+    "$(date -Is)" "$cpu" "$load" "$mu" "$mt" "$su" "$st" "$temp" "$freq" >> "$LOGFILE"
 done
 
-{
-  echo "=== SYSTEM PERF CAPTURE END ==="
-  echo "ended_at: $(date -Is)"
-} >>"$OUTFILE"
-
-echo "Wrote: $OUTFILE"
+echo "Wrote: $LOGFILE"
