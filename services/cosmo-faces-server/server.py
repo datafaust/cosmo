@@ -10,7 +10,7 @@ from typing import List, Optional
 
 import numpy as np
 import cv2
-from fastapi import FastAPI, File, Form, UploadFile, HTTPException
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Response
 from pydantic import BaseModel
 from insightface.app import FaceAnalysis
 
@@ -399,6 +399,9 @@ async def object_detect(
     out.sort(key=lambda d: d.score, reverse=True)
     return out[: int(max_results)]
 
+@app.get("/health")
+def health():
+    return Response(content="im healthy", media_type="text/plain")
 
 if __name__ == "__main__":
     # Running as a script allows the CLI flag to work cleanly.
