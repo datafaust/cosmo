@@ -673,6 +673,7 @@ def main():
     # MediaPipe face detector
     mp_face = mp.solutions.face_detection
     with mp_face.FaceDetection(model_selection=0, min_detection_confidence=0.6) as detector:
+        print("now running main loop, press Ctrl+C to stop")
         try:
             for frame_rgb, raw_jpg in mjpeg_frames(proc):
                 frame_i += 1
@@ -742,7 +743,7 @@ def main():
                     # still print periodic telemetry
                     if now - last_stat > 2.0:
                         last_stat = now
-                        print(f"[STAT] search={search_on} obj_fresh={obj_fresh} obj_dets={len(obj_dets or [])} obj_age={(obj_age or 999):.2f}s")
+                        #print(f"[STAT] search={search_on} obj_fresh={obj_fresh} obj_dets={len(obj_dets or [])} obj_age={(obj_age or 999):.2f}s")
                     continue
 
                 h, w, _ = frame_rgb.shape
@@ -876,20 +877,20 @@ def main():
                             tr.confirm_hits = 0
 
                 # 5) console output (faces)
-                if not det_to_track:
-                    print("No face")
+                #if not det_to_track:
+                    #print("No face")
                 else:
                     parts = []
                     for tid, bb, det_score in det_to_track:
                         tr = tracks.get(tid)
                         label = tr.name if tr else "unknown"
                         parts.append(f"id={tid} {label} (det={det_score:.2f})")
-                    print(" | ".join(parts))
+                    #print(" | ".join(parts))
 
                 # periodic telemetry
                 if now - last_stat > 2.0:
                     last_stat = now
-                    print(f"[STAT] search={search_on} obj_fresh={obj_fresh} obj_dets={len(obj_dets or [])} obj_age={(obj_age or 999):.2f}s")
+                    #print(f"[STAT] search={search_on} obj_fresh={obj_fresh} obj_dets={len(obj_dets or [])} obj_age={(obj_age or 999):.2f}s")
 
         except KeyboardInterrupt:
             print("\nStopping...")
