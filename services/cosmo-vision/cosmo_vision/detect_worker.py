@@ -136,29 +136,24 @@ timeout_s = 2.0
 # 1. must accept a detector object (mediapipe or whatever)
 # 2. while loop or not stop runs detections
 def detection_consumer(store: FrameBuffer, stop: Event, detector, platf):
-    frame_detections: list[CosmoDetection] = []
-    last = 0
-
     pacer = Pacer(det_period)
 
-    # ---- perf window (detection thread) ----
-    det_n = 0
-    tot_cvt = 0.0
-    tot_inf = 0.0
-    tot_age = 0.0
-    win_t0 = perf_counter()
+    last_seq = -1  # <-- persist across iterations
 
     while not stop.is_set():
-
         if not pacer.wait(stop):
             break
 
-        f = store.read_latest_jpeg()[0]
-        if f is None:
-            continue
+        jpg, seq = store.read_latest_jpeg()
 
-        files = {"image": ("frame.jpg", f, "image/jpeg")}
+        # skip if no jpeg yet or it's the same one as last tick
+        if not jpg or seq == last_seq:
+            continue
+        last_seq = seq
+
+        files = {"image": ("frame.jpg", jpg, "image/jpeg")}
         data = {"threshold": str(threshold), "max_results": str(max_results)}
+
         try:
             r = sess.post(url, files=files, data=data, timeout=timeout_s)
             r.raise_for_status()
@@ -166,10 +161,8 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf):
             print(dets)
         except requests.exceptions.Timeout:
             log.warning("Detection request timed out")
-            continue
         except requests.exceptions.RequestException as e:
             log.warning("detection request failed: %s", e)
-            continue
 
         # # -------- IF REMOTE FRAME MUST BE JPEG TO TRANSMIT ------
         # f, seq = store.wait_latest_frame(last, timeout=0.5)
