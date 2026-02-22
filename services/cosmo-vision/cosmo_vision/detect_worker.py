@@ -7,6 +7,7 @@ from threading import Event
 from .framebuffer import FrameBuffer, CosmoDetection, ObjBBOX
 from time import perf_counter, monotonic, sleep
 import platform
+import requests
 
 platf = platform.system()
 
@@ -19,7 +20,7 @@ MODEL_PATH = REPO_ROOT / "models" / "ssd_mobilenet_v2.tflite"
 model_path = str(MODEL_PATH)
 LOG_EVERY_N = 30
 
-TARGET_HZ = 3
+TARGET_HZ = 2
 det_period = 1.0 / TARGET_HZ # for 3 will be .333
 
 
@@ -125,6 +126,11 @@ def capture_detections(raw_detections, out: list[CosmoDetection]) -> None:
 def calculate_frame_ts(start, end):
     return int((end - start) * 1000)
 
+sess = requests.Session()  # for connection pooling
+threshold = 0.45
+max_results = 3
+url = "http://10.2.1.137:8008/object/detect"  # TODO: config
+timeout_s = 2.0
 
 # detection consumer
 # 1. must accept a detector object (mediapipe or whatever)
@@ -147,49 +153,67 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf):
         if not pacer.wait(stop):
             break
 
-        # -------- IF REMOTE FRAME MUST BE JPEG TO TRANSMIT ------
-        f, seq = store.wait_latest_frame(last, timeout=0.5)
+        f = store.read_latest_jpeg()[0]
         if f is None:
             continue
-        last = seq
 
-        t_now = perf_counter()
-        if f.capture_pc:
-            tot_age += (t_now - f.capture_pc)
+        files = {"image": ("frame.jpg", f, "image/jpeg")}
+        data = {"threshold": str(threshold), "max_results": str(max_results)}
+        try:
+            r = sess.post(url, files=files, data=data, timeout=timeout_s)
+            r.raise_for_status()
+            dets = r.json()
+            print(dets)
+        except requests.exceptions.Timeout:
+            log.warning("Detection request timed out")
+            continue
+        except requests.exceptions.RequestException as e:
+            log.warning("detection request failed: %s", e)
+            continue
 
-        # Pi camera is configured as RGB888 -> already RGB
-        if platf == "Linux":
-            frame_rgb = f.latest_frame
-        else:
-            t_cvt0 = perf_counter()
-            frame_rgb = cv2.cvtColor(f.latest_frame, cv2.COLOR_BGR2RGB)
-            tot_cvt += (perf_counter() - t_cvt0)
+        # # -------- IF REMOTE FRAME MUST BE JPEG TO TRANSMIT ------
+        # f, seq = store.wait_latest_frame(last, timeout=0.5)
+        # if f is None:
+        #     continue
+        # last = seq
 
-        ##------ TODO: HERE IS WHERE REMOTE WILL DEFAULT AND LOCAL IS BACKUP --------------
-        # make detections on f.latest_frame using the detector object
-        t_inf0 = perf_counter()
-        raw_detections = make_detections(detector, frame_rgb, f.capture_time)
-        tot_inf += (perf_counter() - t_inf0)
+        # t_now = perf_counter()
+        # if f.capture_pc:
+        #     tot_age += (t_now - f.capture_pc)
 
-        # take raw detections and capture the detections we care about
-        capture_detections(raw_detections, frame_detections)
+        # # Pi camera is configured as RGB888 -> already RGB
+        # if platf == "Linux":
+        #     frame_rgb = f.latest_frame
+        # else:
+        #     t_cvt0 = perf_counter()
+        #     frame_rgb = cv2.cvtColor(f.latest_frame, cv2.COLOR_BGR2RGB)
+        #     tot_cvt += (perf_counter() - t_cvt0)
 
-        det_n += 1
-        if det_n % LOG_EVERY_N == 0:
-            elapsed = perf_counter() - win_t0
-            fps = det_n / elapsed if elapsed > 0 else 0.0
-            avg_cvt_ms = (tot_cvt / det_n) * 1000.0
-            avg_inf_ms = (tot_inf / det_n) * 1000.0
-            avg_age_ms = (tot_age / det_n) * 1000.0
-            log.info(
-                "detperf fps=%.1f | cvt=%.2fms infer=%.2fms age=%.2fms (n=%d)",
-                fps, avg_cvt_ms, avg_inf_ms, avg_age_ms, det_n
-            )
-            det_n = 0
-            tot_cvt = 0.0
-            tot_inf = 0.0
-            tot_age = 0.0
-            win_t0 = perf_counter()
+        # ##------ TODO: HERE IS WHERE REMOTE WILL DEFAULT AND LOCAL IS BACKUP --------------
+        # # make detections on f.latest_frame using the detector object
+        # t_inf0 = perf_counter()
+        # raw_detections = make_detections(detector, frame_rgb, f.capture_time)
+        # tot_inf += (perf_counter() - t_inf0)
+
+        # # take raw detections and capture the detections we care about
+        # capture_detections(raw_detections, frame_detections)
+
+        # det_n += 1
+        # if det_n % LOG_EVERY_N == 0:
+        #     elapsed = perf_counter() - win_t0
+        #     fps = det_n / elapsed if elapsed > 0 else 0.0
+        #     avg_cvt_ms = (tot_cvt / det_n) * 1000.0
+        #     avg_inf_ms = (tot_inf / det_n) * 1000.0
+        #     avg_age_ms = (tot_age / det_n) * 1000.0
+        #     log.info(
+        #         "detperf fps=%.1f | cvt=%.2fms infer=%.2fms age=%.2fms (n=%d)",
+        #         fps, avg_cvt_ms, avg_inf_ms, avg_age_ms, det_n
+        #     )
+        #     det_n = 0
+        #     tot_cvt = 0.0
+        #     tot_inf = 0.0
+        #     tot_age = 0.0
+        #     win_t0 = perf_counter()
 
         ##### ------------------REMOTE OR LOCAL -------------------------------------------
 
