@@ -158,7 +158,7 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf):
             r = sess.post(url, files=files, data=data, timeout=timeout_s)
             r.raise_for_status()
             dets = r.json()
-            print(dets)
+            #print(dets)
         except requests.exceptions.Timeout:
             log.warning("Detection request timed out")
         except requests.exceptions.RequestException as e:
