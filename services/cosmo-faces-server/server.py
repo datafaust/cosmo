@@ -66,7 +66,7 @@ OBJECT_SCORE_DEFAULT = float(os.getenv("OBJECT_SCORE_DEFAULT", "0.45"))
 OBJECT_MAX_RESULTS_DEFAULT = int(os.getenv("OBJECT_MAX_RESULTS_DEFAULT", "3"))
 
 # Hardcoded allowlist for now (you can expand later)
-OBJECT_ALLOWLIST = ["cat"]
+OBJECT_ALLOWLIST = ["cat", "person"]
 
 _object_detector = None
 _object_lock = threading.Lock()
