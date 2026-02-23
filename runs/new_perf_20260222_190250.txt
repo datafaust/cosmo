@@ -1,3 +1,4 @@
+# NEW RUN
 ==== PERF CAPTURE ====
 title:      perf
 start:      2026-02-22T19:02:50-05:00
