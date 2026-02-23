@@ -122,6 +122,18 @@ def capture_detections(raw_detections, out: list[CosmoDetection]) -> None:
             CosmoDetection(label=label, score=score, box=ObjBBOX(int(x1), int(y1), int(x2), int(y2)))
         )
 
+def parse_server_dets(dets_json) -> list[CosmoDetection]:
+    out: list[CosmoDetection] = []
+    for d in dets_json or []:
+        try:
+            label = str(d.get("label", "obj"))
+            score = float(d.get("score", 0.0))
+            x1, y1, x2, y2 = d.get("bbox_xyxy", [0, 0, 0, 0])
+            out.append(CosmoDetection(label=label, score=score, box=ObjBBOX(int(x1), int(y1), int(x2), int(y2))))
+        except Exception:
+            continue
+    return out
+
 
 def calculate_frame_ts(start, end):
     return int((end - start) * 1000)
@@ -157,12 +169,18 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf):
         try:
             r = sess.post(url, files=files, data=data, timeout=timeout_s)
             r.raise_for_status()
-            dets = r.json()
-            print(dets)
+            dets_json = r.json()
+            dets = parse_server_dets(dets_json)
+
+            # publish to shared store for preview overlay
+            store.update_detections(dets, ts=monotonic())
+
         except requests.exceptions.Timeout:
             log.warning("Detection request timed out")
+            store.update_detections([], ts=monotonic())
         except requests.exceptions.RequestException as e:
             log.warning("detection request failed: %s", e)
+            store.update_detections([], ts=monotonic())
 
         # # -------- IF REMOTE FRAME MUST BE JPEG TO TRANSMIT ------
         # f, seq = store.wait_latest_frame(last, timeout=0.5)

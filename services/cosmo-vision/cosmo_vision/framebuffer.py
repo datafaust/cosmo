@@ -4,6 +4,7 @@ from threading import Lock, Event, Thread, Condition
 from collections import deque
 from time import monotonic, sleep
 import numpy as np
+from typing import List, Tuple, Optional
 
 
 @dataclass
@@ -26,6 +27,9 @@ class FrameBuffer:
         self.jpg = None
         self.seq = 0
         self.jpg_src_frame_seq = 0
+        self._dets_lock = Lock()
+        self._dets: List[CosmoDetection] = []
+        self._dets_ts = 0.0  # monotonic timestamp when dets were updated
 
         self.watchers = 0
         self.last_access = monotonic()
@@ -57,6 +61,15 @@ class FrameBuffer:
                 return None, self.frame_seq
             f = self._frames[-1]
             return f.jpg_bytes, self.frame_seq
+        
+    def update_detections(self, dets: List["CosmoDetection"], *, ts: Optional[float] = None) -> None:
+        with self._dets_lock:
+            self._dets = list(dets or [])
+            self._dets_ts = monotonic() if ts is None else float(ts)
+
+    def get_detections(self) -> Tuple[List["CosmoDetection"], float]:
+        with self._dets_lock:
+            return list(self._dets), float(self._dets_ts)
 
     # http server related methods ------
     def touch(self):

@@ -17,6 +17,10 @@ import numpy as np
 
 
 
+OBJ_STALE_S = 1.5   # match your server-side "freshness" window
+PREVIEW_OVERLAY = True
+PREVIEW_QUALITY = 75
+
 ### --------------------------------------
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("vision")
@@ -119,8 +123,7 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
             jpg = encode_jpeg(frame, quality=80)
             perf.add("encode", perf_counter() - t_enc0)
 
-            t_pub0 = perf_counter()
-            store.publish_frame(
+            seq = store.publish_frame(
                 Frame(
                     framed_id=frame_id,
                     capture_time=frame_ts_ms,
@@ -129,11 +132,26 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
                     jpg_bytes=jpg,
                 )
             )
-            perf.add("publish", perf_counter() - t_pub0)
 
-            perf.n_frames += 1
-            perf.add("loop", perf_counter() - t_loop0)
-            perf.maybe_log(frame_id)
+            # ---- Preview output: ONLY build overlay jpeg when preview is active ----
+            if HTTP_SERVER and store.should_encode(idle_seconds=2.0):
+                out_jpg = jpg  # default: raw
+
+                if PREVIEW_OVERLAY:
+                    dets, det_ts = store.get_detections()
+                    det_age = (monotonic() - det_ts) if det_ts else 999.0
+                    det_fresh = bool(dets) and det_age <= OBJ_STALE_S
+
+                    if det_fresh:
+                        annotated = frame.copy()
+                        from .detect_worker import draw_labels  # minimal reuse of existing drawer
+                        draw_labels(annotated, dets)
+                        overlay_jpg = encode_jpeg(annotated, quality=PREVIEW_QUALITY)
+                        if overlay_jpg:
+                            out_jpg = overlay_jpg
+
+                store.update_jpeg(out_jpg, src_frame_seq=seq)
+            
     finally:
         close()
 
