@@ -99,7 +99,7 @@ else:
     host = "127.0.0.1"
 port = 8000
 
-HTTP_SERVER = False
+HTTP_SERVER = True
 
 
 def frame_producer(store: FrameBuffer, platf, stop: Event):
