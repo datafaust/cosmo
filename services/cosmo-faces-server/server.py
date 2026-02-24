@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import argparse
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import cv2
@@ -64,6 +64,7 @@ OBJECT_MODEL_PATH = os.getenv(
 )
 OBJECT_SCORE_DEFAULT = float(os.getenv("OBJECT_SCORE_DEFAULT", "0.45"))
 OBJECT_MAX_RESULTS_DEFAULT = int(os.getenv("OBJECT_MAX_RESULTS_DEFAULT", "3"))
+FACE_MAX_RESULTS_DEFAULT = int(os.getenv("FACE_MAX_RESULTS_DEFAULT", "10"))
 
 # Hardcoded allowlist for now (you can expand later)
 OBJECT_ALLOWLIST = ["cat", "person"]
@@ -227,6 +228,57 @@ class ObjectDet(BaseModel):
     bbox_xyxy: List[int]  # [x0,y0,x1,y1] in pixels
 
 
+class FaceDetectIdentifyDet(BaseModel):
+    label: str
+    score: float
+    bbox_xyxy: List[int]  # [x0,y0,x1,y1] in pixels
+    name: str
+    threshold: float
+    is_known: bool
+
+
+def _face_bbox_xyxy(face, w: int, h: int) -> Optional[Tuple[int, int, int, int]]:
+    fb = getattr(face, "bbox", None)
+    if fb is None:
+        return None
+    x0, y0, x1, y1 = fb.astype(int)
+    x0 = max(0, min(int(x0), w - 1))
+    y0 = max(0, min(int(y0), h - 1))
+    x1 = max(0, min(int(x1), w))
+    y1 = max(0, min(int(y1), h))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def _face_normed_embedding(face) -> Optional[np.ndarray]:
+    emb = getattr(face, "normed_embedding", None)
+    if emb is None:
+        emb = getattr(face, "embedding", None)
+        if emb is None:
+            return None
+        emb = emb / (np.linalg.norm(emb) + 1e-12)
+    return emb.astype(np.float32)
+
+
+def _identify_embedding(
+    q: Optional[np.ndarray],
+    *,
+    threshold: float,
+    centroids: Dict[str, np.ndarray],
+) -> Tuple[str, float, bool]:
+    best_name = "unknown"
+    best_score = -1.0
+    if q is not None and centroids:
+        for name, c in centroids.items():
+            s = cosine_sim(q, c)
+            if s > best_score:
+                best_score = s
+                best_name = name
+    is_known = best_score >= float(threshold)
+    return (best_name if is_known else "unknown", float(best_score), bool(is_known))
+
+
 @app.on_event("startup")
 def _startup():
     init_db()
@@ -313,18 +365,10 @@ async def identify(
     if q is None:
         return IdentifyResponse(track_id=track_id, name="unknown", score=-1.0, threshold=float(threshold), is_known=False)
 
-    best_name = "unknown"
-    best_score = -1.0
-    for name, c in centroids.items():
-        s = cosine_sim(q, c)
-        if s > best_score:
-            best_score = s
-            best_name = name
-
-    is_known = best_score >= float(threshold)
+    best_name, best_score, is_known = _identify_embedding(q, threshold=float(threshold), centroids=centroids)
     return IdentifyResponse(
         track_id=track_id,
-        name=best_name if is_known else "unknown",
+        name=best_name,
         score=float(best_score),
         threshold=float(threshold),
         is_known=is_known,
@@ -398,6 +442,51 @@ async def object_detect(
 
     out.sort(key=lambda d: d.score, reverse=True)
     return out[: int(max_results)]
+
+
+@app.post("/face/detect_identify", response_model=List[FaceDetectIdentifyDet])
+async def face_detect_identify(
+    image: UploadFile = File(...),
+    threshold: float = Form(0.40),
+    max_results: int = Form(FACE_MAX_RESULTS_DEFAULT),
+):
+    data = await image.read()
+    arr = np.frombuffer(data, dtype=np.uint8)
+    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if bgr is None:
+        return []
+
+    faces = face_app.get(bgr)
+    if not faces:
+        return []
+
+    centroids = load_centroids()
+    h, w = bgr.shape[:2]
+    out: List[FaceDetectIdentifyDet] = []
+    for face in faces:
+        bbox = _face_bbox_xyxy(face, w, h)
+        if bbox is None:
+            continue
+        name, score, is_known = _identify_embedding(
+            _face_normed_embedding(face),
+            threshold=float(threshold),
+            centroids=centroids,
+        )
+        x0, y0, x1, y1 = bbox
+        out.append(
+            FaceDetectIdentifyDet(
+                label=name,
+                score=score,
+                bbox_xyxy=[x0, y0, x1, y1],
+                name=name,
+                threshold=float(threshold),
+                is_known=is_known,
+            )
+        )
+
+    out.sort(key=lambda d: d.score, reverse=True)
+    return out[: int(max_results)]
+
 
 @app.get("/health")
 def health():
