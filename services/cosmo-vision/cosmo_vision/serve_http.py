@@ -1,12 +1,16 @@
 # cosmo-vision/cosmo_vision/serve_http.py
+from typing import Optional
+
 from .framebuffer import FrameBuffer
+from .hud import HudPoller
+from .utilities import overlay_hud_lines
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from time import sleep
 from urllib.parse import urlparse
 
 
-def make_preview_handler(framebuf: FrameBuffer):
+def make_preview_handler(framebuf: FrameBuffer, hud_poller: Optional[HudPoller], hud_quality: int):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             path = urlparse(self.path).path
@@ -41,6 +45,11 @@ def make_preview_handler(framebuf: FrameBuffer):
                 if not jpg:
                     self.send_error(503, "No frame yet")
                     return
+                if hud_poller:
+                    lines = hud_poller.lines()
+                    hud_jpg = overlay_hud_lines(jpg, lines, quality=hud_quality) if lines else None
+                    if hud_jpg:
+                        jpg = hud_jpg
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(jpg)))
@@ -65,6 +74,11 @@ def make_preview_handler(framebuf: FrameBuffer):
                             sleep(0.05)
                             continue
                         last_seq = seq
+                        if hud_poller:
+                            lines = hud_poller.lines()
+                            hud_jpg = overlay_hud_lines(jpg, lines, quality=hud_quality) if lines else None
+                            if hud_jpg:
+                                jpg = hud_jpg
 
                         self.wfile.write(b"--frame\r\n")
                         self.wfile.write(b"Content-Type: image/jpeg\r\n")
@@ -84,8 +98,8 @@ def make_preview_handler(framebuf: FrameBuffer):
     return Handler
 
 
-def start_preview_server(framebuf: FrameBuffer, host: str, port: int):
-    server = ThreadingHTTPServer((host, port), make_preview_handler(framebuf))
+def start_preview_server(framebuf: FrameBuffer, host: str, port: int, *, hud_poller: Optional[HudPoller] = None, hud_quality: int = 75):
+    server = ThreadingHTTPServer((host, port), make_preview_handler(framebuf, hud_poller, hud_quality))
     t = Thread(target=server.serve_forever, daemon=True)
     t.start()
     print("server started at http://{}:{}".format(host, port))

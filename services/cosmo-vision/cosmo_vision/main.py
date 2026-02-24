@@ -9,11 +9,12 @@ from time import monotonic, sleep, perf_counter
 import mediapipe as mp
 from .framebuffer import FrameBuffer, Frame
 from .serve_http import start_preview_server
+from .hud import HudPoller
 from .perf import Perf
 from .object_detection_worker import calculate_frame_ts, run_detection_consumer
 from typing import Callable, Optional
 import numpy as np
-from .utilities import encode_jpeg
+from .utilities import encode_jpeg, env_bool, env_float, env_int, env_str
 from .face_detection_worker import FaceClient, run_face_detection_consumer
 import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
@@ -41,25 +42,6 @@ platf = platform.system()
 #         if f is None:
 #             continue
 #         last = seq
-
-def env_str(key: str, default: str) -> str:
-    v = os.getenv(key, "")
-    return v if v != "" else default
-
-def env_int(key: str, default: int) -> int:
-    v = os.getenv(key, "")
-    try:
-        return int(v) if v != "" else default
-    except Exception:
-        return default
-    
-def env_float(key: str, default: float) -> float:
-    v = os.getenv(key, "")
-    try:
-        return float(v) if v != "" else default
-    except Exception:
-        return default
-
 
 # ---------------- MQTT helpers ----------------
 
@@ -240,10 +222,18 @@ def main():
     publisher = MqttPublisher.from_env()
     face_client = FaceClient(identify_url="http://10.2.1.137:8008/identify", threshold=0.40, timeout=(0.6, 1.2))
     identify_period_s = env_float("IDENTIFY_PERIOD_S", 1.0)
+    hud_enable = env_bool("HUD_ENABLE", True)
+    hud_url = env_str("HUD_URL", "http://127.0.0.1:8090/hud/lines")
+    hud_hz = env_float("HUD_HZ", 5.0)
+    hud_max_lines = env_int("HUD_MAX_LINES", 12)
+    hud_poller = None
 
 
     if HTTP_SERVER:
-        start_preview_server(framebuf=store, host=host, port=port)
+        if hud_enable:
+            hud_poller = HudPoller(url=hud_url, hz=max(0.5, hud_hz), max_lines=hud_max_lines)
+            hud_poller.start()
+        start_preview_server(framebuf=store, host=host, port=port, hud_poller=hud_poller, hud_quality=PREVIEW_QUALITY)
 
     if threaded_run:
 
@@ -294,11 +284,14 @@ def main():
             print("Stopping...")
             stop.set()
             tprod.join()
+        finally:
+            if hud_poller is not None:
+                hud_poller.stop()
 
         sleep(1.0)
 
     else:
-        start_preview_server(store, host, port).serve_forever()
+        start_preview_server(store, host, port, hud_poller=hud_poller, hud_quality=PREVIEW_QUALITY).serve_forever()
 
 
 
