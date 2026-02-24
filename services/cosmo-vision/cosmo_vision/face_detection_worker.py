@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import requests
-import mediapipe as mp
 from dataclasses import dataclass
 from threading import Event
 from time import monotonic, time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .framebuffer import FrameBuffer
 from .utilities import encode_jpeg, Pacer
@@ -43,15 +42,23 @@ class Track:
 # ---------------- Face identify client ----------------
 class FaceClient:
     def __init__(self, identify_url: str, threshold: float = 0.40, timeout=(0.6, 1.2)):
-        self.identify_url = identify_url
+        self.detect_identify_url = self._resolve_detect_identify_url(identify_url)
         self.threshold = threshold
         self.timeout = timeout
         self.sess = requests.Session()
 
-    def identify(self, track_id: int, jpg_bytes: bytes) -> Dict:
+    @staticmethod
+    def _resolve_detect_identify_url(url: str) -> str:
+        if url.endswith("/face/detect_identify"):
+            return url
+        if url.endswith("/identify"):
+            return url[: -len("/identify")] + "/face/detect_identify"
+        return url.rstrip("/") + "/face/detect_identify"
+
+    def detect_identify(self, jpg_bytes: bytes) -> List[Dict[str, Any]]:
         files = {"image": ("face.jpg", jpg_bytes, "image/jpeg")}
-        data = {"track_id": str(track_id), "threshold": str(self.threshold)}
-        r = self.sess.post(self.identify_url, files=files, data=data, timeout=self.timeout)
+        data = {"threshold": str(self.threshold)}
+        r = self.sess.post(self.detect_identify_url, files=files, data=data, timeout=self.timeout)
         r.raise_for_status()
         return r.json()
 
@@ -91,23 +98,51 @@ def collect_face_bboxes(detections, *, w: int, h: int, min_box_px: int = 2) -> L
         return out
 
     for det in detections:
-        rb = det.location_data.relative_bounding_box
-        x = int(rb.xmin * w)
-        y = int(rb.ymin * h)
-        bw = int(rb.width * w)
-        bh = int(rb.height * h)
-
-        if bw <= min_box_px or bh <= min_box_px:
+        bb = det.get("bbox_xyxy", [])
+        if len(bb) != 4:
             continue
 
-        x0 = _clamp(x, 0, w - 1)
-        y0 = _clamp(y, 0, h - 1)
-        x1 = _clamp(x + bw, 0, w)
-        y1 = _clamp(y + bh, 0, h)
+        x0 = _clamp(int(bb[0]), 0, w - 1)
+        y0 = _clamp(int(bb[1]), 0, h - 1)
+        x1 = _clamp(int(bb[2]), 0, w)
+        y1 = _clamp(int(bb[3]), 0, h)
+
+        if (x1 - x0) <= min_box_px or (y1 - y0) <= min_box_px:
+            continue
         if x1 <= x0 or y1 <= y0:
             continue
 
         out.append((x0, y0, x1, y1))
+
+    return out
+
+
+def collect_face_identity(detections, *, w: int, h: int, min_box_px: int = 2) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if not detections:
+        return out
+
+    for det in detections:
+        bb = det.get("bbox_xyxy", [])
+        if len(bb) != 4:
+            continue
+        x0 = _clamp(int(bb[0]), 0, w - 1)
+        y0 = _clamp(int(bb[1]), 0, h - 1)
+        x1 = _clamp(int(bb[2]), 0, w)
+        y1 = _clamp(int(bb[3]), 0, h)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        if (x1 - x0) <= min_box_px or (y1 - y0) <= min_box_px:
+            continue
+
+        out.append(
+            {
+                "bbox": (x0, y0, x1, y1),
+                "name": str(det.get("name", "unknown")),
+                "is_known": bool(det.get("is_known", False)),
+                "score": float(det.get("score", -1.0)),
+            }
+        )
 
     return out
 
@@ -195,7 +230,6 @@ def face_detection_consumer(
 
     # knobs
     track_ttl = 1.5
-    identify_period = 0.75
     min_iou = 0.20
     confirm_required = 2
     latch_hold = 2.5
@@ -204,113 +238,105 @@ def face_detection_consumer(
     # pace the whole worker at 3 Hz
     pacer = Pacer(period_s=1.0 / 3.0)
 
-    mp_face = mp.solutions.face_detection
-    with mp_face.FaceDetection(model_selection=0, min_detection_confidence=0.5) as face_det:
-        last_seq = 0
-        while not stop.is_set():
-            if not pacer.wait(stop):
-                break
+    last_seq = 0
+    while not stop.is_set():
+        if not pacer.wait(stop):
+            break
 
-            # Pacer is the clock; keep this wait short so it doesn't defeat pacing
-            frame, seq = store.wait_latest_frame(last_seq, timeout=0.05)
-            if frame is None:
+        # Pacer is the clock; keep this wait short so it doesn't defeat pacing
+        frame, seq = store.wait_latest_frame(last_seq, timeout=0.05)
+        if frame is None:
+            continue
+        last_seq = seq
+
+        img = frame.latest_frame
+        if img is None:
+            continue
+
+        # time bases
+        now_mono = monotonic()     # internal timing (TTL, rate limits)
+        now_ts = int(time())       # wall clock (MQTT payloads)
+
+        # 1) prune stale tracks (publish face_lost with epoch ts)
+        prune_stale_tracks(
+            tracks=tracks,
+            now_mono=now_mono,
+            now_ts=now_ts,
+            track_ttl=track_ttl,
+            publish=publish,
+        )
+
+        frame_jpg = encode_jpeg(img, quality=80)
+        if not frame_jpg:
+            continue
+
+        try:
+            dets = face_client.detect_identify(frame_jpg)
+        except Exception:
+            for tr in tracks.values():
+                if (now_mono - tr.last_good_name_time) > latch_hold:
+                    tr.name = "unknown"
+                    tr.confirm_hits = 0
+            continue
+
+        # 2) collect detections -> bboxes + identity
+        h, w = img.shape[:2]
+        det_identity = collect_face_identity(dets, w=w, h=h)
+        if not det_identity:
+            continue
+        det_bboxes = [d["bbox"] for d in det_identity]
+
+        # 3) match to tracks
+        det_to_track, next_track_id = match_detections_to_tracks(
+            det_bboxes=det_bboxes,
+            tracks=tracks,
+            now_mono=now_mono,
+            now_ts=now_ts,
+            next_track_id=next_track_id,
+            min_iou=min_iou,
+        )
+
+        # 4) apply identity per track + publish
+        for i, (tid, bb) in enumerate(det_to_track):
+            tr = tracks.get(tid)
+            if tr is None:
                 continue
-            last_seq = seq
+            ident = det_identity[i]
 
-            img = frame.latest_frame
-            if img is None:
-                continue
+            tr.last_identify = now_mono
+            tr.score = float(ident.get("score", -1.0))
 
-            # time bases
-            now_mono = monotonic()     # internal timing (TTL, rate limits)
-            now_ts = int(time())       # wall clock (MQTT payloads)
+            if ident.get("is_known", False):
+                tr.confirm_hits += 1
+                candidate = str(ident.get("name", "unknown"))
 
-            # MediaPipe face detection
-            results = face_det.process(img)
+                if tr.confirm_hits >= confirm_required:
+                    tr.name = candidate
+                    tr.last_good_name_time = now_mono
 
-            # 1) prune stale tracks (publish face_lost with epoch ts)
-            prune_stale_tracks(
-                tracks=tracks,
-                now_mono=now_mono,
-                now_ts=now_ts,
-                track_ttl=track_ttl,
-                publish=publish,
-            )
+                    if tr.name != "unknown":
+                        x0, y0, x1, y1 = bb
+                        should_publish = (tr.name != tr.last_published_name)
+                        if publish_interval_s > 0:
+                            should_publish = should_publish or ((now_mono - tr.last_published_mono) >= publish_interval_s)
 
-            # 2) collect detections -> bboxes
-            h, w = img.shape[:2]
-            det_bboxes = collect_face_bboxes(getattr(results, "detections", None), w=w, h=h)
-            if not det_bboxes:
-                continue
-
-            # 3) match to tracks
-            det_to_track, next_track_id = match_detections_to_tracks(
-                det_bboxes=det_bboxes,
-                tracks=tracks,
-                now_mono=now_mono,
-                now_ts=now_ts,
-                next_track_id=next_track_id,
-                min_iou=min_iou,
-            )
-
-            # 4) identify per-track periodically + publish
-            for tid, bb in det_to_track:
-                tr = tracks.get(tid)
-                if tr is None:
-                    continue
-                if (now_mono - tr.last_identify) < identify_period:
-                    continue
-
-                x0, y0, x1, y1 = bb
-                crop = img[y0:y1, x0:x1]
-                if crop.size == 0:
-                    continue
-
-                crop_jpg = encode_jpeg(crop, quality=85)
-                if not crop_jpg:
-                    continue
-
-                tr.last_identify = now_mono
-                try:
-                    resp = face_client.identify(tid, crop_jpg)
-                except Exception:
-                    if (now_mono - tr.last_good_name_time) > latch_hold:
-                        tr.name = "unknown"
-                        tr.confirm_hits = 0
-                    continue
-
-                tr.score = float(resp.get("score", -1.0))
-
-                if resp.get("is_known", False):
-                    tr.confirm_hits += 1
-                    candidate = str(resp.get("name", "unknown"))
-
-                    if tr.confirm_hits >= confirm_required:
-                        tr.name = candidate
-                        tr.last_good_name_time = now_mono
-
-                        if tr.name != "unknown":
-                            should_publish = (tr.name != tr.last_published_name)
-                            if publish_interval_s > 0:
-                                should_publish = should_publish or ((now_mono - tr.last_published_mono) >= publish_interval_s)
-
-                            if should_publish:
-                                publish(
-                                    "face_ident",
-                                    {
-                                        "person_id": tr.name,
-                                        "confidence": tr.score,
-                                        "track_id": tid,
-                                        "bbox": [x0, y0, x1, y1],
-                                        "ts": int(now_ts),
-                                    },
-                                )
-                                tr.last_published_name = tr.name
-                                tr.last_published_mono = now_mono
-                else:
-                    if (now_mono - tr.last_good_name_time) > latch_hold:
-                        tr.name = "unknown"
-                        tr.confirm_hits = 0
+                        if should_publish:
+                            publish(
+                                "face_ident",
+                                {
+                                    "person_id": tr.name,
+                                    "confidence": tr.score,
+                                    "track_id": tid,
+                                    "bbox": [x0, y0, x1, y1],
+                                    "ts": int(now_ts),
+                                },
+                            )
+                            tr.last_published_name = tr.name
+                            tr.last_published_mono = now_mono
+            else:
+                if (now_mono - tr.last_good_name_time) > latch_hold:
+                    tr.name = "unknown"
+                    tr.confirm_hits = 0
 
 
 def run_face_detection_consumer(
