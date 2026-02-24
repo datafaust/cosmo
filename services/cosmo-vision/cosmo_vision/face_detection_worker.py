@@ -6,11 +6,11 @@ import requests
 import mediapipe as mp
 from dataclasses import dataclass
 from threading import Event
-from time import monotonic
+from time import monotonic, time
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .framebuffer import FrameBuffer
-from .utilities import encode_jpeg
+from .utilities import encode_jpeg, Pacer
 
 
 # ---------------- Track state ----------------
@@ -21,16 +21,23 @@ BBox = Tuple[int, int, int, int]
 class Track:
     track_id: int
     bbox: BBox
+
+    # monotonic timestamps (for rate limiting / TTL)
     last_seen: float
     last_identify: float
+    last_good_name_time: float = 0.0
+    last_published_mono: float = 0.0
+
+    # wall-clock epoch seconds (for MQTT payloads)
+    last_seen_ts: int = 0
+
+    # identity state
     name: str = "unknown"
     score: float = -1.0
-    last_good_name_time: float = 0.0
     confirm_hits: int = 0
 
     # MQTT publish state
     last_published_name: str = "unknown"
-    last_published_ts: float = 0.0
 
 
 # ---------------- Face identify client ----------------
@@ -109,14 +116,11 @@ def match_detections_to_tracks(
     *,
     det_bboxes: List[BBox],
     tracks: Dict[int, Track],
-    now: float,
+    now_mono: float,
+    now_ts: int,
     next_track_id: int,
     min_iou: float = 0.20,
 ) -> Tuple[List[Tuple[int, BBox]], int]:
-    """
-    Update/create tracks based on IoU matching.
-    Returns det_to_track = [(track_id, bbox), ...] and updated next_track_id.
-    """
     assigned = set()
     det_to_track: List[Tuple[int, BBox]] = []
 
@@ -135,13 +139,20 @@ def match_detections_to_tracks(
         if best_tid is not None and best_score >= min_iou:
             tr = tracks[best_tid]
             tr.bbox = bb
-            tr.last_seen = now
+            tr.last_seen = now_mono
+            tr.last_seen_ts = now_ts
             assigned.add(best_tid)
             det_to_track.append((best_tid, bb))
         else:
             tid = next_track_id
             next_track_id += 1
-            tracks[tid] = Track(track_id=tid, bbox=bb, last_seen=now, last_identify=0.0)
+            tracks[tid] = Track(
+                track_id=tid,
+                bbox=bb,
+                last_seen=now_mono,
+                last_seen_ts=now_ts,
+                last_identify=0.0,
+            )
             assigned.add(tid)
             det_to_track.append((tid, bb))
 
@@ -151,14 +162,12 @@ def match_detections_to_tracks(
 def prune_stale_tracks(
     *,
     tracks: Dict[int, Track],
-    now: float,
+    now_mono: float,
+    now_ts: int,
     track_ttl: float,
     publish: Callable[[str, dict], None],
 ) -> None:
-    """
-    Removes stale tracks and publishes face_lost if that track had a known name published before.
-    """
-    stale_ids = [tid for tid, tr in tracks.items() if (now - tr.last_seen) > track_ttl]
+    stale_ids = [tid for tid, tr in tracks.items() if (now_mono - tr.last_seen) > track_ttl]
     for tid in stale_ids:
         tr = tracks.get(tid)
         if tr and tr.last_published_name != "unknown":
@@ -167,8 +176,8 @@ def prune_stale_tracks(
                 {
                     "person_id": tr.last_published_name,
                     "track_id": tid,
-                    "last_seen_ts": int(tr.last_seen),
-                    "ts": int(now),
+                    "last_seen_ts": int(tr.last_seen_ts),
+                    "ts": int(now_ts),
                 },
             )
         tracks.pop(tid, None)
@@ -184,20 +193,26 @@ def face_detection_consumer(
     tracks: Dict[int, Track] = {}
     next_track_id = 1
 
-    # tracking + identify knobs (mirror OG intent)
+    # knobs
     track_ttl = 1.5
     identify_period = 0.75
     min_iou = 0.20
-
     confirm_required = 2
     latch_hold = 2.5
-    publish_interval_s = 0.0  # 0 => only transitions (same semantics as OG)
+    publish_interval_s = 0.0  # 0 => only transitions
+
+    # pace the whole worker at 3 Hz
+    pacer = Pacer(period_s=1.0 / 3.0)
 
     mp_face = mp.solutions.face_detection
     with mp_face.FaceDetection(model_selection=0, min_detection_confidence=0.5) as face_det:
         last_seq = 0
         while not stop.is_set():
-            frame, seq = store.wait_latest_frame(last_seq, timeout=0.5)
+            if not pacer.wait(stop):
+                break
+
+            # Pacer is the clock; keep this wait short so it doesn't defeat pacing
+            frame, seq = store.wait_latest_frame(last_seq, timeout=0.05)
             if frame is None:
                 continue
             last_seq = seq
@@ -206,12 +221,21 @@ def face_detection_consumer(
             if img is None:
                 continue
 
+            # time bases
+            now_mono = monotonic()     # internal timing (TTL, rate limits)
+            now_ts = int(time())       # wall clock (MQTT payloads)
+
             # MediaPipe face detection
             results = face_det.process(img)
-            now = monotonic()
 
-            # 1) prune stale tracks (and publish lost if needed)
-            prune_stale_tracks(tracks=tracks, now=now, track_ttl=track_ttl, publish=publish)
+            # 1) prune stale tracks (publish face_lost with epoch ts)
+            prune_stale_tracks(
+                tracks=tracks,
+                now_mono=now_mono,
+                now_ts=now_ts,
+                track_ttl=track_ttl,
+                publish=publish,
+            )
 
             # 2) collect detections -> bboxes
             h, w = img.shape[:2]
@@ -223,7 +247,8 @@ def face_detection_consumer(
             det_to_track, next_track_id = match_detections_to_tracks(
                 det_bboxes=det_bboxes,
                 tracks=tracks,
-                now=now,
+                now_mono=now_mono,
+                now_ts=now_ts,
                 next_track_id=next_track_id,
                 min_iou=min_iou,
             )
@@ -233,7 +258,7 @@ def face_detection_consumer(
                 tr = tracks.get(tid)
                 if tr is None:
                     continue
-                if (now - tr.last_identify) < identify_period:
+                if (now_mono - tr.last_identify) < identify_period:
                     continue
 
                 x0, y0, x1, y1 = bb
@@ -245,18 +270,15 @@ def face_detection_consumer(
                 if not crop_jpg:
                     continue
 
-                tr.last_identify = now
+                tr.last_identify = now_mono
                 try:
                     resp = face_client.identify(tid, crop_jpg)
-                    print(resp)
                 except Exception:
-                    # if we haven't had a good name recently, allow it to decay
-                    if (now - tr.last_good_name_time) > latch_hold:
+                    if (now_mono - tr.last_good_name_time) > latch_hold:
                         tr.name = "unknown"
                         tr.confirm_hits = 0
                     continue
 
-                # server response handling (OG-style)
                 tr.score = float(resp.get("score", -1.0))
 
                 if resp.get("is_known", False):
@@ -265,12 +287,12 @@ def face_detection_consumer(
 
                     if tr.confirm_hits >= confirm_required:
                         tr.name = candidate
-                        tr.last_good_name_time = now
+                        tr.last_good_name_time = now_mono
 
                         if tr.name != "unknown":
                             should_publish = (tr.name != tr.last_published_name)
                             if publish_interval_s > 0:
-                                should_publish = should_publish or ((now - tr.last_published_ts) >= publish_interval_s)
+                                should_publish = should_publish or ((now_mono - tr.last_published_mono) >= publish_interval_s)
 
                             if should_publish:
                                 publish(
@@ -280,14 +302,13 @@ def face_detection_consumer(
                                         "confidence": tr.score,
                                         "track_id": tid,
                                         "bbox": [x0, y0, x1, y1],
-                                        "ts": int(now),
+                                        "ts": int(now_ts),
                                     },
                                 )
                                 tr.last_published_name = tr.name
-                                tr.last_published_ts = now
+                                tr.last_published_mono = now_mono
                 else:
-                    # unknown result -> allow name to decay after latch_hold
-                    if (now - tr.last_good_name_time) > latch_hold:
+                    if (now_mono - tr.last_good_name_time) > latch_hold:
                         tr.name = "unknown"
                         tr.confirm_hits = 0
 
