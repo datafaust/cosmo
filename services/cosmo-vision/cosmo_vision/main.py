@@ -239,6 +239,7 @@ def main():
 
     publisher = MqttPublisher.from_env()
     face_client = FaceClient(identify_url="http://10.2.1.137:8008/identify", threshold=0.40, timeout=(0.6, 1.2))
+    identify_period_s = env_float("IDENTIFY_PERIOD_S", 1.0)
 
 
     if HTTP_SERVER:
@@ -269,7 +270,11 @@ def main():
             tcons_face = Thread(
                 target=run_face_detection_consumer,
                 args=(store, face_client, stop, publisher.publish),
-                kwargs={"http_preview": HTTP_SERVER and PREVIEW_OVERLAY and PREVIEW_OVERLAY_IN_WORKER, "preview_quality": PREVIEW_QUALITY},
+                kwargs={
+                    "http_preview": HTTP_SERVER and PREVIEW_OVERLAY and PREVIEW_OVERLAY_IN_WORKER,
+                    "preview_quality": PREVIEW_QUALITY,
+                    "identify_period_s": identify_period_s,
+                },
                 daemon=True,
             )
 
