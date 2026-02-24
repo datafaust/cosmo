@@ -8,7 +8,7 @@ Type=simple
 User=cosmo
 WorkingDirectory=/home/cosmo/cosmo/services/cosmo-brain
 EnvironmentFile=/home/cosmo/cosmo/services/cosmo-brain/config.env
-ExecStart=/usr/bin/python3 /home/cosmo/cosmo/services/cosmo-brain/brain.py
+ExecStart=/home/cosmo/cosmo/services/cosmo-brain/.venv/bin/python /home/cosmo/cosmo/services/cosmo-brain/brain.py
 Restart=always
 RestartSec=2
 
