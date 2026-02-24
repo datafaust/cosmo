@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import cv2
-import numpy as np
 import requests
 from dataclasses import dataclass
 from threading import Event
@@ -11,7 +9,7 @@ from time import monotonic, time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .framebuffer import CosmoDetection, FrameBuffer, ObjBBOX
-from .utilities import Pacer, draw_labels, encode_jpeg
+from .utilities import Pacer, encode_jpeg, overlay_jpeg
 
 
 # ---------------- Track state ----------------
@@ -212,17 +210,6 @@ def _to_overlay_dets(track_rows: List[Tuple[int, BBox]], tracks: Dict[int, Track
     return out
 
 
-def _overlay_jpeg(jpg_bytes: bytes, frame_dets: List[CosmoDetection], *, quality: int) -> Optional[bytes]:
-    if not jpg_bytes or not frame_dets:
-        return None
-    arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
-    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if frame is None:
-        return None
-    draw_labels(frame, frame_dets)
-    return encode_jpeg(frame, quality=quality)
-
-
 # ---------------- Worker loop ----------------
 def face_detection_consumer(
     store: FrameBuffer,
@@ -352,7 +339,7 @@ def face_detection_consumer(
         overlay_dets = _to_overlay_dets(det_to_track, tracks)
         store.update_detections(overlay_dets, ts=now_mono)
         if http_preview and overlay_dets and store.should_encode(idle_seconds=2.0):
-            overlay_jpg = _overlay_jpeg(frame_jpg, overlay_dets, quality=preview_quality)
+            overlay_jpg = overlay_jpeg(frame_jpg, overlay_dets, quality=preview_quality)
             if overlay_jpg:
                 store.update_jpeg(overlay_jpg, src_frame_seq=seq)
 
