@@ -69,3 +69,14 @@ def draw_labels(frame, frame_dets):
             cv2.LINE_AA,
         )
     return frame
+
+
+def overlay_jpeg(jpg_bytes: bytes, frame_dets, *, quality: int) -> Optional[bytes]:
+    if not jpg_bytes or not frame_dets:
+        return None
+    arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        return None
+    draw_labels(frame, frame_dets)
+    return encode_jpeg(frame, quality=quality)

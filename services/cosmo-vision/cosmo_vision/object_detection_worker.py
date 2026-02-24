@@ -1,16 +1,13 @@
 # /cosmo-vision/cosmo_vision/detect_worker.py
 from pathlib import Path
 import mediapipe as mp
-import cv2
 import logging
 from threading import Event
 from .framebuffer import FrameBuffer, CosmoDetection, ObjBBOX
 from time import perf_counter, monotonic, sleep
 import platform
 import requests
-import numpy as np
-from .utilities import Pacer, encode_jpeg, draw_labels
-from typing import Optional
+from .utilities import Pacer, overlay_jpeg
 
 platf = platform.system()
 
@@ -37,17 +34,6 @@ options = ObjectDetectorOptions(
     running_mode=VisionRunningMode.VIDEO,
     category_allowlist=["person", "cat", "stove", "refrigerator", "oven", "microwave"],
 )
-
-
-def _overlay_jpeg(jpg_bytes: bytes, frame_dets, *, quality: int) -> Optional[bytes]:
-    if not jpg_bytes or not frame_dets:
-        return None
-    arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
-    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if frame is None:
-        return None
-    draw_labels(frame, frame_dets)
-    return encode_jpeg(frame, quality=quality)
 
 
 def make_detections(detector, frame_rgb, frame_ts_ms, enforce_conf_thresh=True, conf_thresh=0.5):
@@ -131,7 +117,7 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf, *, http
             # publish to shared store for preview overlay
             store.update_detections(dets, ts=monotonic())
             if http_preview and dets and store.should_encode(idle_seconds=2.0):
-                overlay_jpg = _overlay_jpeg(jpg, dets, quality=preview_quality)
+                overlay_jpg = overlay_jpeg(jpg, dets, quality=preview_quality)
                 if overlay_jpg:
                     store.update_jpeg(overlay_jpg, src_frame_seq=seq)
 

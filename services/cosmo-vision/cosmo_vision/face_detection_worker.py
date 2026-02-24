@@ -8,8 +8,8 @@ from threading import Event
 from time import monotonic, time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .framebuffer import FrameBuffer
-from .utilities import encode_jpeg, Pacer
+from .framebuffer import CosmoDetection, FrameBuffer, ObjBBOX
+from .utilities import Pacer, encode_jpeg, overlay_jpeg
 
 
 # ---------------- Track state ----------------
@@ -193,12 +193,32 @@ def prune_stale_tracks(
         tracks.pop(tid, None)
 
 
+def _to_overlay_dets(track_rows: List[Tuple[int, BBox]], tracks: Dict[int, Track]) -> List[CosmoDetection]:
+    out: List[CosmoDetection] = []
+    for tid, bb in track_rows:
+        tr = tracks.get(tid)
+        if tr is None:
+            continue
+        x0, y0, x1, y1 = bb
+        out.append(
+            CosmoDetection(
+                label=tr.name or "unknown",
+                score=tr.score,
+                box=ObjBBOX(int(x0), int(y0), int(x1), int(y1)),
+            )
+        )
+    return out
+
+
 # ---------------- Worker loop ----------------
 def face_detection_consumer(
     store: FrameBuffer,
     face_client: FaceClient,
     stop: Event,
     publish: Callable[[str, dict], None],
+    *,
+    http_preview: bool = False,
+    preview_quality: int = 75,
 ):
     tracks: Dict[int, Track] = {}
     next_track_id = 1
@@ -248,6 +268,7 @@ def face_detection_consumer(
         try:
             dets = face_client.detect_identify(frame_jpg)
         except Exception:
+            store.update_detections([], ts=now_mono)
             for tr in tracks.values():
                 if (now_mono - tr.last_good_name_time) > latch_hold:
                     tr.name = "unknown"
@@ -258,6 +279,7 @@ def face_detection_consumer(
         h, w = img.shape[:2]
         det_identity = collect_face_identity(dets, w=w, h=h)
         if not det_identity:
+            store.update_detections([], ts=now_mono)
             continue
         det_bboxes = [d["bbox"] for d in det_identity]
 
@@ -314,14 +336,31 @@ def face_detection_consumer(
                     tr.name = "unknown"
                     tr.confirm_hits = 0
 
+        overlay_dets = _to_overlay_dets(det_to_track, tracks)
+        store.update_detections(overlay_dets, ts=now_mono)
+        if http_preview and overlay_dets and store.should_encode(idle_seconds=2.0):
+            overlay_jpg = overlay_jpeg(frame_jpg, overlay_dets, quality=preview_quality)
+            if overlay_jpg:
+                store.update_jpeg(overlay_jpg, src_frame_seq=seq)
+
 
 def run_face_detection_consumer(
     store: FrameBuffer,
     face_client: FaceClient,
     stop: Event,
     publish: Callable[[str, dict], None],
+    *,
+    http_preview: bool = False,
+    preview_quality: int = 75,
 ):
     try:
-        face_detection_consumer(store, face_client, stop, publish)
+        face_detection_consumer(
+            store,
+            face_client,
+            stop,
+            publish,
+            http_preview=http_preview,
+            preview_quality=preview_quality,
+        )
     except Exception as e:
         print(f"Face detection consumer error: {e}")
