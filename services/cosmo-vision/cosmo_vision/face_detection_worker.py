@@ -92,31 +92,6 @@ def _iou(a: BBox, b: BBox) -> float:
     return (inter / union) if union > 0 else 0.0
 
 
-def collect_face_bboxes(detections, *, w: int, h: int, min_box_px: int = 2) -> List[BBox]:
-    out: List[BBox] = []
-    if not detections:
-        return out
-
-    for det in detections:
-        bb = det.get("bbox_xyxy", [])
-        if len(bb) != 4:
-            continue
-
-        x0 = _clamp(int(bb[0]), 0, w - 1)
-        y0 = _clamp(int(bb[1]), 0, h - 1)
-        x1 = _clamp(int(bb[2]), 0, w)
-        y1 = _clamp(int(bb[3]), 0, h)
-
-        if (x1 - x0) <= min_box_px or (y1 - y0) <= min_box_px:
-            continue
-        if x1 <= x0 or y1 <= y0:
-            continue
-
-        out.append((x0, y0, x1, y1))
-
-    return out
-
-
 def collect_face_identity(detections, *, w: int, h: int, min_box_px: int = 2) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     if not detections:
