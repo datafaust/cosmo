@@ -1,3 +1,5 @@
+
+-- new refactor with audio loop
 ==== PERF CAPTURE ====
 title:      perf
 start:      2026-02-24T11:21:36-05:00

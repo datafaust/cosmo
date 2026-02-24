@@ -1,0 +1,10 @@
+
+# .codex/config.toml — project defaults (checked into repo)
+
+# Good default for interactive agent work:
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+
+# Keep network off by default; enable per-run when needed.
+# [sandbox_workspace_write]
+# network_access = true
