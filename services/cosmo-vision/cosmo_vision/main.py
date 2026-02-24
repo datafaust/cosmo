@@ -7,14 +7,14 @@ from threading import Event, Thread
 from collections import deque
 from time import monotonic, sleep, perf_counter
 import mediapipe as mp
-import platform
 from .framebuffer import FrameBuffer, Frame
 from .serve_http import start_preview_server
 from .perf import Perf
-from .detect_worker import calculate_frame_ts, run_detection_consumer
+from .object_detection_worker import calculate_frame_ts, run_detection_consumer
 from typing import Callable, Optional
 import numpy as np
-
+from .utilities import encode_jpeg
+from .face_detection_worker import FaceClient, face_detection_consumer
 
 
 OBJ_STALE_S = 1.5   # match your server-side "freshness" window
@@ -36,19 +36,6 @@ platf = platform.system()
 #             continue
 #         last = seq
 
-
-def encode_frame(frame_bgr, publish):
-    ok, buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-    if not ok:
-        return
-    publish(buf.tobytes())
-
-# encode np array to jpeg for remote payload
-def encode_jpeg(frame_bgr: np.ndarray, quality: int = 80) -> Optional[bytes]:
-    if frame_bgr is None:
-        return None
-    ok, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
-    return buf.tobytes() if ok else None
 
 
 # main run for now ----
@@ -144,7 +131,7 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
 
                     if det_fresh:
                         annotated = frame.copy()
-                        from .detect_worker import draw_labels  # minimal reuse of existing drawer
+                        from .object_detection_worker import draw_labels  # minimal reuse of existing drawer
                         draw_labels(annotated, dets)
                         overlay_jpg = encode_jpeg(annotated, quality=PREVIEW_QUALITY)
                         if overlay_jpg:
@@ -157,12 +144,14 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
 
 
 threaded_run = True
-OBJECT_DETECTION = True
+OBJECT_DETECTION = False
+FACE_DETECTION = True
 
 
 def main():
     store = FrameBuffer()
     stop = Event()
+    FaceClient = FaceClient(identify_url="http://10.2.1.137:8008/identify", threshold=0.40, timeout=(0.6, 1.2))
 
 
     if HTTP_SERVER:
@@ -184,12 +173,17 @@ def main():
         if OBJECT_DETECTION:
             tcons_odap = Thread(target=run_detection_consumer, args=(store, stop, platf), daemon=True)
 
+        if FACE_DETECTION:
+            tcons_face = Thread(target=face_detection_consumer, args=(store, FaceClient, stop), daemon=True)
 
         tprod.start()
         #tcons_dummy.start()
         
         if OBJECT_DETECTION:
             tcons_odap.start()
+
+        if FACE_DETECTION:
+            tcons_face.start()
 
         try:
             while tprod.is_alive():

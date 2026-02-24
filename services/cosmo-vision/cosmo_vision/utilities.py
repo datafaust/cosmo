@@ -1,0 +1,55 @@
+from time import monotonic, sleep
+import cv2
+from typing import Optional
+
+# pacer for detection loop - returns true when it's time to do detection based on the target hz
+class Pacer:
+    """
+    A simple fixed-rate pacer.
+    - Maintains internal next_t (persistent across calls)
+    - Sleeps until next tick
+    - If late, skips missed ticks to stay on cadence
+    - Can wake early if stop is set (optional)
+    """
+    def __init__(self, period_s: float, start_t = None):
+        self.period_s = float(period_s)
+        self.next_t = monotonic() if start_t is None else float(start_t)
+
+    def wait(self, stop = None) -> bool:
+        """
+        Blocks until it's time for the next tick.
+        Returns True when it's time to run detection.
+        Returns False if stop was set while waiting.
+        """
+        while True:
+            now = monotonic()
+            dt = self.next_t - now
+
+            # Too early -> wait
+            if dt > 0:
+                if stop is None:
+                    sleep(dt)
+                else:
+                    # Event.wait(dt) returns True if stop was set during wait
+                    if stop.wait(dt):
+                        return False
+                continue
+
+            # We're at/after next_t. If very late, skip missed periods.
+            lag = now - self.next_t
+            if lag >= self.period_s:
+                missed = int(lag // self.period_s)
+                self.next_t += missed * self.period_s
+
+            # Schedule the next tick (one period ahead)
+            self.next_t += self.period_s
+            return True
+
+
+
+# encode np array to jpeg for remote payload
+def encode_jpeg(frame_bgr: np.ndarray, quality: int = 80) -> Optional[bytes]:
+    if frame_bgr is None:
+        return None
+    ok, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    return buf.tobytes() if ok else None
