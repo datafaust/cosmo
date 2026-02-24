@@ -80,3 +80,37 @@ def overlay_jpeg(jpg_bytes: bytes, frame_dets, *, quality: int) -> Optional[byte
         return None
     draw_labels(frame, frame_dets)
     return encode_jpeg(frame, quality=quality)
+
+
+def overlay_hud_lines(jpg_bytes: bytes, lines, *, quality: int) -> Optional[bytes]:
+    if not jpg_bytes or not lines:
+        return None
+    arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        return None
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.5
+    thickness = 1
+    pad = 4
+    line_gap = 2
+    x0, y0 = 10, 10
+
+    sizes = [cv2.getTextSize(str(line), font, font_scale, thickness)[0] for line in lines]
+    if not sizes:
+        return None
+
+    max_w = max(w for w, _ in sizes)
+    total_h = sum(h for _, h in sizes) + line_gap * (len(sizes) - 1)
+    box_w = max_w + 2 * pad
+    box_h = total_h + 2 * pad
+
+    cv2.rectangle(frame, (x0, y0), (x0 + box_w, y0 + box_h), (0, 0, 0), -1)
+
+    y = y0 + pad + sizes[0][1]
+    for line, (_, h) in zip(lines, sizes):
+        cv2.putText(frame, str(line), (x0 + pad, y), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+        y += h + line_gap
+
+    return encode_jpeg(frame, quality=quality)

@@ -9,6 +9,7 @@ from time import monotonic, sleep, perf_counter
 import mediapipe as mp
 from .framebuffer import FrameBuffer, Frame
 from .serve_http import start_preview_server
+from .hud import HudPoller
 from .perf import Perf
 from .object_detection_worker import calculate_frame_ts, run_detection_consumer
 from typing import Callable, Optional
@@ -59,6 +60,12 @@ def env_float(key: str, default: float) -> float:
         return float(v) if v != "" else default
     except Exception:
         return default
+
+def env_bool(key: str, default: bool = False) -> bool:
+    v = os.getenv(key, "")
+    if v == "":
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "y", "on")
 
 
 # ---------------- MQTT helpers ----------------
@@ -240,10 +247,18 @@ def main():
     publisher = MqttPublisher.from_env()
     face_client = FaceClient(identify_url="http://10.2.1.137:8008/identify", threshold=0.40, timeout=(0.6, 1.2))
     identify_period_s = env_float("IDENTIFY_PERIOD_S", 1.0)
+    hud_enable = env_bool("HUD_ENABLE", True)
+    hud_url = env_str("HUD_URL", "http://127.0.0.1:8090/hud/lines")
+    hud_hz = env_float("HUD_HZ", 5.0)
+    hud_max_lines = env_int("HUD_MAX_LINES", 12)
+    hud_poller = None
 
 
     if HTTP_SERVER:
-        start_preview_server(framebuf=store, host=host, port=port)
+        if hud_enable:
+            hud_poller = HudPoller(url=hud_url, hz=max(0.5, hud_hz), max_lines=hud_max_lines)
+            hud_poller.start()
+        start_preview_server(framebuf=store, host=host, port=port, hud_poller=hud_poller, hud_quality=PREVIEW_QUALITY)
 
     if threaded_run:
 
@@ -294,11 +309,14 @@ def main():
             print("Stopping...")
             stop.set()
             tprod.join()
+        finally:
+            if hud_poller is not None:
+                hud_poller.stop()
 
         sleep(1.0)
 
     else:
-        start_preview_server(store, host, port).serve_forever()
+        start_preview_server(store, host, port, hud_poller=hud_poller, hud_quality=PREVIEW_QUALITY).serve_forever()
 
 
 
