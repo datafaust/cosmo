@@ -7,6 +7,7 @@ import threading
 import argparse
 from datetime import datetime, timezone
 from typing import List, Optional
+from typing import Dict, Tuple
 
 import numpy as np
 import cv2
@@ -64,6 +65,7 @@ OBJECT_MODEL_PATH = os.getenv(
 )
 OBJECT_SCORE_DEFAULT = float(os.getenv("OBJECT_SCORE_DEFAULT", "0.45"))
 OBJECT_MAX_RESULTS_DEFAULT = int(os.getenv("OBJECT_MAX_RESULTS_DEFAULT", "3"))
+FACE_MAX_RESULTS_DEFAULT = int(os.getenv("FACE_MAX_RESULTS_DEFAULT", "10"))
 
 # Hardcoded allowlist for now (you can expand later)
 OBJECT_ALLOWLIST = ["cat", "person"]
@@ -225,6 +227,38 @@ class ObjectDet(BaseModel):
     label: str
     score: float
     bbox_xyxy: List[int]  # [x0,y0,x1,y1] in pixels
+
+
+class FaceDetectIdentifyDet(BaseModel):
+    bbox_xyxy: List[int]  # [x0,y0,x1,y1] in pixels
+    name: str
+    score: float
+    threshold: float
+    is_known: bool
+
+
+def _face_bbox_xyxy(face, w: int, h: int) -> Optional[Tuple[int, int, int, int]]:
+    fb = getattr(face, "bbox", None)
+    if fb is None:
+        return None
+    x1, y1, x2, y2 = fb.astype(int)
+    x1 = max(0, min(int(x1), w - 1))
+    y1 = max(0, min(int(y1), h - 1))
+    x2 = max(0, min(int(x2), w))
+    y2 = max(0, min(int(y2), h))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _face_normed_embedding(face) -> Optional[np.ndarray]:
+    emb = getattr(face, "normed_embedding", None)
+    if emb is None:
+        emb = getattr(face, "embedding", None)
+        if emb is None:
+            return None
+        emb = emb / (np.linalg.norm(emb) + 1e-12)
+    return emb.astype(np.float32)
 
 
 @app.on_event("startup")
@@ -395,6 +429,62 @@ async def object_detect(
         y1 = max(0, min(y1, H))
 
         out.append(ObjectDet(label=label, score=score, bbox_xyxy=[x0, y0, x1, y1]))
+
+    out.sort(key=lambda d: d.score, reverse=True)
+    return out[: int(max_results)]
+
+
+@app.post("/face/detect_identify", response_model=List[FaceDetectIdentifyDet])
+async def face_detect_identify(
+    image: UploadFile = File(...),
+    threshold: float = Form(0.40),
+    max_results: int = Form(FACE_MAX_RESULTS_DEFAULT),
+):
+    """
+    Multi-face detection + identification on full frame.
+    Returns pixel bboxes and identity fields for each detected face.
+    """
+    data = await image.read()
+    arr = np.frombuffer(data, dtype=np.uint8)
+    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if bgr is None:
+        return []
+
+    faces = face_app.get(bgr)
+    if not faces:
+        return []
+
+    centroids: Dict[str, np.ndarray] = load_centroids()
+    H, W = bgr.shape[:2]
+    out: List[FaceDetectIdentifyDet] = []
+
+    for face in faces:
+        bbox = _face_bbox_xyxy(face, W, H)
+        if bbox is None:
+            continue
+
+        q = _face_normed_embedding(face)
+        best_name = "unknown"
+        best_score = -1.0
+
+        if q is not None and centroids:
+            for name, c in centroids.items():
+                s = cosine_sim(q, c)
+                if s > best_score:
+                    best_score = s
+                    best_name = name
+
+        is_known = best_score >= float(threshold)
+        x0, y0, x1, y1 = bbox
+        out.append(
+            FaceDetectIdentifyDet(
+                bbox_xyxy=[x0, y0, x1, y1],
+                name=best_name if is_known else "unknown",
+                score=float(best_score),
+                threshold=float(threshold),
+                is_known=is_known,
+            )
+        )
 
     out.sort(key=lambda d: d.score, reverse=True)
     return out[: int(max_results)]

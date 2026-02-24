@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from threading import Event
 from time import monotonic, time
 from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any
 
 from .framebuffer import FrameBuffer
 from .utilities import encode_jpeg, Pacer
@@ -55,6 +56,22 @@ class FaceClient:
         r.raise_for_status()
         return r.json()
 
+    def detect_identify(self, jpg_bytes: bytes, max_results: int = 10) -> List[Dict[str, Any]]:
+        detect_identify_url = self.identify_url
+        if detect_identify_url.endswith("/identify"):
+            detect_identify_url = detect_identify_url[: -len("/identify")] + "/face/detect_identify"
+        else:
+            detect_identify_url = detect_identify_url.rstrip("/") + "/face/detect_identify"
+
+        files = {"image": ("frame.jpg", jpg_bytes, "image/jpeg")}
+        data = {"threshold": str(self.threshold), "max_results": str(int(max_results))}
+        r = self.sess.post(detect_identify_url, files=files, data=data, timeout=self.timeout)
+        r.raise_for_status()
+        payload = r.json()
+        if isinstance(payload, list):
+            return payload
+        return []
+
     def close(self) -> None:
         try:
             self.sess.close()
@@ -83,6 +100,21 @@ def _iou(a: BBox, b: BBox) -> float:
     area_b = (bx1 - bx0) * (by1 - by0)
     union = area_a + area_b - inter
     return (inter / union) if union > 0 else 0.0
+
+
+def _safe_bbox_xyxy(raw_bbox: Any, w: int, h: int) -> Optional[BBox]:
+    if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+        return None
+    try:
+        x0 = _clamp(int(raw_bbox[0]), 0, max(0, w - 1))
+        y0 = _clamp(int(raw_bbox[1]), 0, max(0, h - 1))
+        x1 = _clamp(int(raw_bbox[2]), 0, max(0, w))
+        y1 = _clamp(int(raw_bbox[3]), 0, max(0, h))
+    except Exception:
+        return None
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0, y0, x1, y1)
 
 
 def collect_face_bboxes(detections, *, w: int, h: int, min_box_px: int = 2) -> List[BBox]:
@@ -236,6 +268,104 @@ def face_detection_consumer(
                 track_ttl=track_ttl,
                 publish=publish,
             )
+
+            # Remote full-frame face detect+identify path (one JPEG upload per tick).
+            frame_jpg = frame.jpg_bytes if getattr(frame, "jpg_bytes", None) else encode_jpeg(img, quality=85)
+            if not frame_jpg:
+                continue
+            try:
+                remote_dets = face_client.detect_identify(frame_jpg, max_results=10)
+            except Exception:
+                for tr in tracks.values():
+                    if (now_mono - tr.last_good_name_time) > latch_hold:
+                        tr.name = "unknown"
+                        tr.confirm_hits = 0
+                continue
+
+            h, w = img.shape[:2]
+            det_bboxes: List[BBox] = []
+            det_meta: List[Dict[str, Any]] = []
+            for det in remote_dets:
+                if not isinstance(det, dict):
+                    continue
+                bb = _safe_bbox_xyxy(det.get("bbox_xyxy"), w=w, h=h)
+                if bb is None:
+                    continue
+                det_bboxes.append(bb)
+                det_meta.append(det)
+
+            if not det_bboxes:
+                continue
+
+            # 3) match to tracks
+            det_to_track, next_track_id = match_detections_to_tracks(
+                det_bboxes=det_bboxes,
+                tracks=tracks,
+                now_mono=now_mono,
+                now_ts=now_ts,
+                next_track_id=next_track_id,
+                min_iou=min_iou,
+            )
+
+            used_det_idx = set()
+
+            # 4) apply identify result per matched track + publish
+            for tid, bb in det_to_track:
+                tr = tracks.get(tid)
+                if tr is None:
+                    continue
+                tr.last_identify = now_mono
+
+                det_idx: Optional[int] = None
+                for idx, candidate_bb in enumerate(det_bboxes):
+                    if idx in used_det_idx:
+                        continue
+                    if candidate_bb == bb:
+                        det_idx = idx
+                        break
+                if det_idx is None:
+                    continue
+                used_det_idx.add(det_idx)
+
+                resp = det_meta[det_idx]
+                tr.score = float(resp.get("score", -1.0))
+                x0, y0, x1, y1 = bb
+
+                if bool(resp.get("is_known", False)):
+                    tr.confirm_hits += 1
+                    candidate = str(resp.get("name", "unknown"))
+
+                    if tr.confirm_hits >= confirm_required:
+                        tr.name = candidate
+                        tr.last_good_name_time = now_mono
+
+                        if tr.name != "unknown":
+                            should_publish = (tr.name != tr.last_published_name)
+                            if publish_interval_s > 0:
+                                should_publish = should_publish or ((now_mono - tr.last_published_mono) >= publish_interval_s)
+
+                            if should_publish:
+                                publish(
+                                    "face_ident",
+                                    {
+                                        "person_id": tr.name,
+                                        "confidence": tr.score,
+                                        "track_id": tid,
+                                        "bbox": [x0, y0, x1, y1],
+                                        "ts": int(now_ts),
+                                    },
+                                )
+                                tr.last_published_name = tr.name
+                                tr.last_published_mono = now_mono
+                else:
+                    if (now_mono - tr.last_good_name_time) > latch_hold:
+                        tr.name = "unknown"
+                        tr.confirm_hits = 0
+
+            continue
+
+            # MediaPipe face detection
+            results = face_det.process(img)
 
             # 2) collect detections -> bboxes
             h, w = img.shape[:2]
