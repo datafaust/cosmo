@@ -8,7 +8,9 @@ from .framebuffer import FrameBuffer, CosmoDetection, ObjBBOX
 from time import perf_counter, monotonic, sleep
 import platform
 import requests
-from .utilities import Pacer
+import numpy as np
+from .utilities import Pacer, encode_jpeg
+from typing import Optional
 
 platf = platform.system()
 
@@ -51,6 +53,17 @@ def draw_labels(frame, frame_dets):
             cv2.LINE_AA,
         )
     return frame
+
+
+def _overlay_jpeg(jpg_bytes: bytes, frame_dets, *, quality: int) -> Optional[bytes]:
+    if not jpg_bytes or not frame_dets:
+        return None
+    arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        return None
+    draw_labels(frame, frame_dets)
+    return encode_jpeg(frame, quality=quality)
 
 
 def make_detections(detector, frame_rgb, frame_ts_ms, enforce_conf_thresh=True, conf_thresh=0.5):
@@ -106,7 +119,7 @@ timeout_s = 2.0
 # detection consumer
 # 1. must accept a detector object (mediapipe or whatever)
 # 2. while loop or not stop runs detections
-def detection_consumer(store: FrameBuffer, stop: Event, detector, platf):
+def detection_consumer(store: FrameBuffer, stop: Event, detector, platf, *, http_preview: bool = False, preview_quality: int = 75):
     pacer = Pacer(det_period)
 
     last_seq = -1  # <-- persist across iterations
@@ -133,6 +146,10 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf):
 
             # publish to shared store for preview overlay
             store.update_detections(dets, ts=monotonic())
+            if http_preview and dets and store.should_encode(idle_seconds=2.0):
+                overlay_jpg = _overlay_jpeg(jpg, dets, quality=preview_quality)
+                if overlay_jpg:
+                    store.update_jpeg(overlay_jpg, src_frame_seq=seq)
 
         except requests.exceptions.Timeout:
             log.warning("Detection request timed out")
@@ -188,6 +205,6 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf):
         ##### ------------------REMOTE OR LOCAL -------------------------------------------
 
 
-def run_detection_consumer(store: FrameBuffer, stop: Event, platf: str):
+def run_detection_consumer(store: FrameBuffer, stop: Event, platf: str, *, http_preview: bool = False, preview_quality: int = 75):
     with mp.tasks.vision.ObjectDetector.create_from_options(options) as detector:
-        detection_consumer(store, stop, detector, platf)
+        detection_consumer(store, stop, detector, platf, http_preview=http_preview, preview_quality=preview_quality)
