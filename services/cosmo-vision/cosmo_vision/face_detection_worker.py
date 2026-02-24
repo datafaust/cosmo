@@ -277,7 +277,7 @@ def face_detection_consumer(
             if tr is None:
                 continue
             ident = det_identity[i]
-            if ident: print(ident)
+            #if ident: print(ident)
 
             tr.last_identify = now_mono
             tr.score = float(ident.get("score", -1.0))
