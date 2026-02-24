@@ -31,6 +31,10 @@ class FrameBuffer:
         self._dets: List[CosmoDetection] = []
         self._dets_ts = 0.0  # monotonic timestamp when dets were updated
 
+        self._face_lock = Lock()
+        self._face_tracks: List[FaceTrackLabel] = []
+        self._face_ts = 0.0  # monotonic timestamp when face tracks were updated
+
         self.watchers = 0
         self.last_access = monotonic()
 
@@ -70,6 +74,15 @@ class FrameBuffer:
     def get_detections(self) -> Tuple[List["CosmoDetection"], float]:
         with self._dets_lock:
             return list(self._dets), float(self._dets_ts)
+
+    def update_face_tracks(self, tracks: List["FaceTrackLabel"], *, ts: Optional[float] = None) -> None:
+        with self._face_lock:
+            self._face_tracks = list(tracks or [])
+            self._face_ts = monotonic() if ts is None else float(ts)
+
+    def get_face_tracks(self) -> Tuple[List["FaceTrackLabel"], float]:
+        with self._face_lock:
+            return list(self._face_tracks), float(self._face_ts)
 
     # http server related methods ------
     def touch(self):
@@ -116,3 +129,8 @@ class CosmoDetection:
     score: float
     box: ObjBBOX
 
+
+@dataclass(frozen=True, slots=True)
+class FaceTrackLabel:
+    label: str
+    box: ObjBBOX

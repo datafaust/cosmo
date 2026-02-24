@@ -8,8 +8,8 @@ from threading import Event
 from time import monotonic, time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .framebuffer import FrameBuffer
-from .utilities import encode_jpeg, Pacer
+from .framebuffer import FrameBuffer, ObjBBOX, FaceTrackLabel
+from .utilities import encode_jpeg, Pacer, draw_labels
 
 
 # ---------------- Track state ----------------
@@ -122,6 +122,27 @@ def collect_face_identity(detections, *, w: int, h: int, min_box_px: int = 2) ->
     return out
 
 
+def face_tracks_to_labels(tracks: List[Track], *, frame_shape: Tuple[int, int, int]) -> List[FaceTrackLabel]:
+    """
+    Adapter for preview overlays.
+    Expects face tracks with bbox in pixel coords (x0, y0, x1, y1), possibly out of bounds.
+    Returns draw_labels-compatible entries with clamped boxes and a name label (or "unknown").
+    """
+    h, w = frame_shape[:2]
+    out: List[FaceTrackLabel] = []
+    for tr in tracks:
+        x0, y0, x1, y1 = tr.bbox
+        x0 = _clamp(int(x0), 0, w - 1)
+        y0 = _clamp(int(y0), 0, h - 1)
+        x1 = _clamp(int(x1), 0, w)
+        y1 = _clamp(int(y1), 0, h)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        label = tr.name if tr.name else "unknown"
+        out.append(FaceTrackLabel(label=label, box=ObjBBOX(x0, y0, x1, y1)))
+    return out
+
+
 def match_detections_to_tracks(
     *,
     det_bboxes: List[BBox],
@@ -199,6 +220,11 @@ def face_detection_consumer(
     face_client: FaceClient,
     stop: Event,
     publish: Callable[[str, dict], None],
+    *,
+    http_preview: bool = False,
+    preview_quality: int = 75,
+    preview_overlay: bool = True,
+    preview_overlay_in_worker: bool = True,
 ):
     tracks: Dict[int, Track] = {}
     next_track_id = 1
@@ -257,7 +283,10 @@ def face_detection_consumer(
         # 2) collect detections -> bboxes + identity
         h, w = img.shape[:2]
         det_identity = collect_face_identity(dets, w=w, h=h)
+        preview_enabled = http_preview and preview_overlay and preview_overlay_in_worker
         if not det_identity:
+            if preview_enabled:
+                store.update_face_tracks([], ts=now_mono)
             continue
         det_bboxes = [d["bbox"] for d in det_identity]
 
@@ -314,14 +343,39 @@ def face_detection_consumer(
                     tr.name = "unknown"
                     tr.confirm_hits = 0
 
+        if preview_enabled:
+            face_labels = face_tracks_to_labels(list(tracks.values()), frame_shape=img.shape)
+            store.update_face_tracks(face_labels, ts=now_mono)
+
+            if face_labels and store.should_encode(idle_seconds=2.0):
+                annotated = img.copy()
+                draw_labels(annotated, face_labels)
+                overlay_jpg = encode_jpeg(annotated, quality=preview_quality)
+                if overlay_jpg:
+                    store.update_jpeg(overlay_jpg, src_frame_seq=seq)
+
 
 def run_face_detection_consumer(
     store: FrameBuffer,
     face_client: FaceClient,
     stop: Event,
     publish: Callable[[str, dict], None],
+    *,
+    http_preview: bool = False,
+    preview_quality: int = 75,
+    preview_overlay: bool = True,
+    preview_overlay_in_worker: bool = True,
 ):
     try:
-        face_detection_consumer(store, face_client, stop, publish)
+        face_detection_consumer(
+            store,
+            face_client,
+            stop,
+            publish,
+            http_preview=http_preview,
+            preview_quality=preview_quality,
+            preview_overlay=preview_overlay,
+            preview_overlay_in_worker=preview_overlay_in_worker,
+        )
     except Exception as e:
         print(f"Face detection consumer error: {e}")

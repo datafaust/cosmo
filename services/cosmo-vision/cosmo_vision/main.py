@@ -22,6 +22,7 @@ import json
 
 
 OBJ_STALE_S = 1.5   # match your server-side "freshness" window
+FACE_STALE_S = 1.5
 PREVIEW_OVERLAY = True
 PREVIEW_OVERLAY_IN_WORKER = True
 PREVIEW_QUALITY = 75
@@ -209,6 +210,9 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
                 dets, det_ts = store.get_detections()
                 det_age = (monotonic() - det_ts) if det_ts else 999.0
                 det_fresh = bool(dets) and det_age <= OBJ_STALE_S
+                face_tracks, face_ts = store.get_face_tracks()
+                face_age = (monotonic() - face_ts) if face_ts else 999.0
+                face_fresh = bool(face_tracks) and face_age <= FACE_STALE_S
 
                 if PREVIEW_OVERLAY and not PREVIEW_OVERLAY_IN_WORKER and det_fresh:
                     annotated = frame.copy()
@@ -218,7 +222,7 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
                     if overlay_jpg:
                         out_jpg = overlay_jpg
 
-                if not (PREVIEW_OVERLAY and PREVIEW_OVERLAY_IN_WORKER and det_fresh):
+                if not (PREVIEW_OVERLAY and PREVIEW_OVERLAY_IN_WORKER and (det_fresh or face_fresh)):
                     store.update_jpeg(out_jpg, src_frame_seq=seq)
             
     finally:
@@ -265,7 +269,17 @@ def main():
             )
 
         if FACE_DETECTION:
-            tcons_face = Thread(target=face_detection_consumer, args=(store, face_client, stop, publisher.publish), daemon=True)
+            tcons_face = Thread(
+                target=face_detection_consumer,
+                args=(store, face_client, stop, publisher.publish),
+                kwargs={
+                    "http_preview": HTTP_SERVER and PREVIEW_OVERLAY and PREVIEW_OVERLAY_IN_WORKER,
+                    "preview_quality": PREVIEW_QUALITY,
+                    "preview_overlay": PREVIEW_OVERLAY,
+                    "preview_overlay_in_worker": PREVIEW_OVERLAY_IN_WORKER,
+                },
+                daemon=True,
+            )
 
         tprod.start()
         #tcons_dummy.start()
