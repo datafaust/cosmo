@@ -219,6 +219,7 @@ def face_detection_consumer(
     *,
     http_preview: bool = False,
     preview_quality: int = 75,
+    identify_period_s: float = 1.0,
 ):
     tracks: Dict[int, Track] = {}
     next_track_id = 1
@@ -301,6 +302,8 @@ def face_detection_consumer(
             ident = det_identity[i]
             #if ident: print(ident)
 
+            if identify_period_s > 0 and (now_mono - tr.last_identify) < identify_period_s:
+                continue
             tr.last_identify = now_mono
             tr.score = float(ident.get("score", -1.0))
 
@@ -352,6 +355,7 @@ def run_face_detection_consumer(
     *,
     http_preview: bool = False,
     preview_quality: int = 75,
+    identify_period_s: float = 1.0,
 ):
     try:
         face_detection_consumer(
@@ -361,6 +365,7 @@ def run_face_detection_consumer(
             publish,
             http_preview=http_preview,
             preview_quality=preview_quality,
+            identify_period_s=identify_period_s,
         )
     except Exception as e:
         print(f"Face detection consumer error: {e}")
