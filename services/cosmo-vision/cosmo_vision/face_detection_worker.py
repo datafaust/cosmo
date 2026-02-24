@@ -248,6 +248,7 @@ def face_detection_consumer(
                 tr.last_identify = now
                 try:
                     resp = face_client.identify(tid, crop_jpg)
+                    print(resp)
                 except Exception:
                     # if we haven't had a good name recently, allow it to decay
                     if (now - tr.last_good_name_time) > latch_hold:
