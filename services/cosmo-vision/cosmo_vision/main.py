@@ -25,6 +25,7 @@ OBJ_STALE_S = 1.5   # match your server-side "freshness" window
 PREVIEW_OVERLAY = True
 PREVIEW_OVERLAY_IN_WORKER = True
 PREVIEW_QUALITY = 75
+HTTP_SERVER = True
 
 ### --------------------------------------
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -169,7 +170,7 @@ else:
     host = "127.0.0.1"
 port = 8000
 
-HTTP_SERVER = True
+
 
 
 def frame_producer(store: FrameBuffer, platf, stop: Event):
