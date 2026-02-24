@@ -1,3 +1,5 @@
+-- NEW PROCESS aka REFACTOR
+
 ==== PERF CAPTURE ====
 title:      perf
 start:      2026-02-24T10:22:18-05:00
