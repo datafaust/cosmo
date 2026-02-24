@@ -1,6 +1,7 @@
 from time import monotonic, sleep
 import cv2
 from typing import Optional
+import numpy as np
 
 # pacer for detection loop - returns true when it's time to do detection based on the target hz
 class Pacer:
