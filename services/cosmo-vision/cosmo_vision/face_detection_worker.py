@@ -23,6 +23,12 @@ class FaceClient:
         r = self.sess.post(self.identify_url, files=files, data=data, timeout=self.timeout)
         r.raise_for_status()
         return r.json()
+    
+    def close(self) -> None:
+        try:
+            self.sess.close()
+        except Exception:
+            pass
 
 
 def face_detection_consumer(store: FrameBuffer, face_client: FaceClient, stop: Event):

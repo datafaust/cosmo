@@ -151,7 +151,7 @@ FACE_DETECTION = True
 def main():
     store = FrameBuffer()
     stop = Event()
-    FaceClient = FaceClient(identify_url="http://10.2.1.137:8008/identify", threshold=0.40, timeout=(0.6, 1.2))
+    face_client = FaceClient(identify_url="http://10.2.1.137:8008/identify", threshold=0.40, timeout=(0.6, 1.2))
 
 
     if HTTP_SERVER:
@@ -174,7 +174,7 @@ def main():
             tcons_odap = Thread(target=run_detection_consumer, args=(store, stop, platf), daemon=True)
 
         if FACE_DETECTION:
-            tcons_face = Thread(target=face_detection_consumer, args=(store, FaceClient, stop), daemon=True)
+            tcons_face = Thread(target=face_detection_consumer, args=(store, face_client, stop), daemon=True)
 
         tprod.start()
         #tcons_dummy.start()
