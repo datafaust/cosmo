@@ -226,7 +226,7 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
 
 
 threaded_run = True
-OBJECT_DETECTION = True
+OBJECT_DETECTION = False
 FACE_DETECTION = False
 
 
