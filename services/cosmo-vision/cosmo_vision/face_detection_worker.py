@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import requests
-import mediapipe as mp
 from dataclasses import dataclass
 from threading import Event
 from time import monotonic, time
@@ -50,7 +49,6 @@ class FaceClient:
         self.timeout_s = _env_float("FACE_DETECT_TIMEOUT_S", float(timeout[1] if isinstance(timeout, tuple) else timeout))
         self.detect_every_n = max(1, _env_int("FACE_DETECT_EVERY_N", 2))
         self.stale_s = _env_float("FACE_DETECT_STALE_S", 1.5)
-        self.use_local_detect = _env_bool("FACE_DETECT_USE_LOCAL", False)
 
         base_url = os.getenv("FACES_SERVER_URL", "").strip().rstrip("/")
         if not base_url:
@@ -63,13 +61,6 @@ class FaceClient:
 
         self.sess = requests.Session()
         self.sess.headers.update({"Connection": "keep-alive"})
-
-    def identify(self, track_id: int, jpg_bytes: bytes) -> Dict:
-        files = {"image": ("face.jpg", jpg_bytes, "image/jpeg")}
-        data = {"track_id": str(track_id), "threshold": str(self.threshold)}
-        r = self.sess.post(self.identify_url, files=files, data=data, timeout=self.timeout)
-        r.raise_for_status()
-        return r.json()
 
     def detect_identify(self, jpg_bytes: bytes, max_results: int = 10) -> List[Dict[str, Any]]:
         files = {"image": ("frame.jpg", jpg_bytes, "image/jpeg")}
@@ -88,13 +79,6 @@ class FaceClient:
             self.sess.close()
         except Exception:
             pass
-
-
-def _env_bool(key: str, default: bool = False) -> bool:
-    v = os.getenv(key, "")
-    if v == "":
-        return bool(default)
-    return v.strip().lower() in ("1", "true", "yes", "y", "on")
 
 
 def _env_int(key: str, default: int) -> int:
@@ -261,7 +245,6 @@ def face_detection_consumer(
 
     # knobs
     track_ttl = 1.5
-    identify_period = 0.75
     min_iou = 0.20
     confirm_required = 2
     latch_hold = 2.5
@@ -395,79 +378,7 @@ def face_detection_consumer(
 
                 _apply_identity(tr, det_meta[det_idx], bb, now_mono, now_ts)
 
-    def _run_local_loop() -> None:
-        nonlocal next_track_id
-        mp_face = mp.solutions.face_detection
-        with mp_face.FaceDetection(model_selection=0, min_detection_confidence=0.5) as face_det:
-            last_seq = 0
-            while not stop.is_set():
-                if not pacer.wait(stop):
-                    break
-
-                frame, seq = store.wait_latest_frame(last_seq, timeout=0.05)
-                if frame is None:
-                    continue
-                last_seq = seq
-
-                img = frame.latest_frame
-                if img is None:
-                    continue
-
-                now_mono = monotonic()
-                now_ts = int(time())
-                prune_stale_tracks(
-                    tracks=tracks,
-                    now_mono=now_mono,
-                    now_ts=now_ts,
-                    track_ttl=track_ttl,
-                    publish=publish,
-                )
-
-                results = face_det.process(img)
-                h, w = img.shape[:2]
-                det_bboxes = collect_face_bboxes(getattr(results, "detections", None), w=w, h=h)
-                if not det_bboxes:
-                    continue
-
-                det_to_track, next_track_id = match_detections_to_tracks(
-                    det_bboxes=det_bboxes,
-                    tracks=tracks,
-                    now_mono=now_mono,
-                    now_ts=now_ts,
-                    next_track_id=next_track_id,
-                    min_iou=min_iou,
-                )
-
-                for tid, bb in det_to_track:
-                    tr = tracks.get(tid)
-                    if tr is None:
-                        continue
-                    if (now_mono - tr.last_identify) < identify_period:
-                        continue
-
-                    x0, y0, x1, y1 = bb
-                    crop = img[y0:y1, x0:x1]
-                    if crop.size == 0:
-                        continue
-                    crop_jpg = encode_jpeg(crop, quality=85)
-                    if not crop_jpg:
-                        continue
-
-                    tr.last_identify = now_mono
-                    try:
-                        resp = face_client.identify(tid, crop_jpg)
-                    except Exception:
-                        if (now_mono - tr.last_good_name_time) > latch_hold:
-                            tr.name = "unknown"
-                            tr.confirm_hits = 0
-                        continue
-
-                    _apply_identity(tr, resp, bb, now_mono, now_ts)
-
-    if face_client.use_local_detect:
-        _run_local_loop()
-    else:
-        _run_remote_loop()
+    _run_remote_loop()
 
 
 def run_face_detection_consumer(
