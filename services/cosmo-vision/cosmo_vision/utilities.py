@@ -54,3 +54,18 @@ def encode_jpeg(frame_bgr: np.ndarray, quality: int = 80) -> Optional[bytes]:
         return None
     ok, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
     return buf.tobytes() if ok else None
+
+def draw_labels(frame, frame_dets):
+    for det in frame_dets:
+        cv2.rectangle(frame, (det.box.x1, det.box.y1), (det.box.x2, det.box.y2), (0, 255, 0), 2)
+        cv2.putText(
+            frame,
+            str(det.label),
+            (det.box.x1, det.box.y1),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1,
+            (0, 0, 0),
+            2,
+            cv2.LINE_AA,
+        )
+    return frame

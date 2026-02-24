@@ -9,7 +9,7 @@ from time import perf_counter, monotonic, sleep
 import platform
 import requests
 import numpy as np
-from .utilities import Pacer, encode_jpeg
+from .utilities import Pacer, encode_jpeg, draw_labels
 from typing import Optional
 
 platf = platform.system()
@@ -37,22 +37,6 @@ options = ObjectDetectorOptions(
     running_mode=VisionRunningMode.VIDEO,
     category_allowlist=["person", "cat", "stove", "refrigerator", "oven", "microwave"],
 )
-
-
-def draw_labels(frame, frame_dets):
-    for det in frame_dets:
-        cv2.rectangle(frame, (det.box.x1, det.box.y1), (det.box.x2, det.box.y2), (0, 255, 0), 2)
-        cv2.putText(
-            frame,
-            str(det.label),
-            (det.box.x1, det.box.y1),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1,
-            (0, 0, 0),
-            2,
-            cv2.LINE_AA,
-        )
-    return frame
 
 
 def _overlay_jpeg(jpg_bytes: bytes, frame_dets, *, quality: int) -> Optional[bytes]:
