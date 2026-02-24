@@ -231,7 +231,7 @@ def face_detection_consumer(
     publish_interval_s = 0.0  # 0 => only transitions
 
     # pace the whole worker at 3 Hz
-    pacer = Pacer(period_s=1.0 / 5.0)
+    pacer = Pacer(period_s=1.0 / 3.0)
 
     last_seq = 0
     while not stop.is_set():
