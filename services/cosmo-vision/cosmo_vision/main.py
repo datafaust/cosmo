@@ -14,7 +14,7 @@ from .perf import Perf
 from .object_detection_worker import calculate_frame_ts, run_detection_consumer
 from typing import Callable, Optional
 import numpy as np
-from .utilities import encode_jpeg
+from .utilities import encode_jpeg, env_bool, env_float, env_int, env_str
 from .face_detection_worker import FaceClient, run_face_detection_consumer
 import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
@@ -42,31 +42,6 @@ platf = platform.system()
 #         if f is None:
 #             continue
 #         last = seq
-
-def env_str(key: str, default: str) -> str:
-    v = os.getenv(key, "")
-    return v if v != "" else default
-
-def env_int(key: str, default: int) -> int:
-    v = os.getenv(key, "")
-    try:
-        return int(v) if v != "" else default
-    except Exception:
-        return default
-    
-def env_float(key: str, default: float) -> float:
-    v = os.getenv(key, "")
-    try:
-        return float(v) if v != "" else default
-    except Exception:
-        return default
-
-def env_bool(key: str, default: bool = False) -> bool:
-    v = os.getenv(key, "")
-    if v == "":
-        return default
-    return v.strip().lower() in ("1", "true", "yes", "y", "on")
-
 
 # ---------------- MQTT helpers ----------------
 

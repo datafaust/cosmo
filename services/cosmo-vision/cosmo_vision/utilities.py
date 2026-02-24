@@ -2,6 +2,7 @@ from time import monotonic, sleep
 import cv2
 from typing import Optional
 import numpy as np
+import os
 
 # pacer for detection loop - returns true when it's time to do detection based on the target hz
 class Pacer:
@@ -45,6 +46,34 @@ class Pacer:
             # Schedule the next tick (one period ahead)
             self.next_t += self.period_s
             return True
+
+
+def env_str(key: str, default: str) -> str:
+    v = os.getenv(key, "")
+    return v if v != "" else default
+
+
+def env_int(key: str, default: int) -> int:
+    v = os.getenv(key, "")
+    try:
+        return int(v) if v != "" else default
+    except Exception:
+        return default
+
+
+def env_float(key: str, default: float) -> float:
+    v = os.getenv(key, "")
+    try:
+        return float(v) if v != "" else default
+    except Exception:
+        return default
+
+
+def env_bool(key: str, default: bool = False) -> bool:
+    v = os.getenv(key, "")
+    if v == "":
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "y", "on")
 
 
 
