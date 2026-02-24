@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 echo "[dev] Repo root: ${ROOT}"
 
 # Toggle services (defaults: on)
-: "${START_BRAIN:=1}"
+: "${START_BRAIN:=0}"
 : "${START_AUDIO:=1}"
 : "${START_VISION:=1}"
 : "${START_HUD:=1}"
