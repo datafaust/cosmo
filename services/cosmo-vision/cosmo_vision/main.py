@@ -14,7 +14,7 @@ from .object_detection_worker import calculate_frame_ts, run_detection_consumer
 from typing import Callable, Optional
 import numpy as np
 from .utilities import encode_jpeg
-from .face_detection_worker import FaceClient, face_detection_consumer
+from .face_detection_worker import FaceClient, run_face_detection_consumer
 import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
 import os
@@ -265,7 +265,12 @@ def main():
             )
 
         if FACE_DETECTION:
-            tcons_face = Thread(target=face_detection_consumer, args=(store, face_client, stop, publisher.publish), daemon=True)
+            tcons_face = Thread(
+                target=run_face_detection_consumer,
+                args=(store, face_client, stop, publisher.publish),
+                kwargs={"http_preview": HTTP_SERVER and PREVIEW_OVERLAY and PREVIEW_OVERLAY_IN_WORKER, "preview_quality": PREVIEW_QUALITY},
+                daemon=True,
+            )
 
         tprod.start()
         #tcons_dummy.start()
