@@ -14,7 +14,7 @@ from .perf import Perf
 from .object_detection_worker import calculate_frame_ts, run_detection_consumer
 from typing import Callable, Optional
 import numpy as np
-from .utilities import encode_jpeg, env_float, env_int, env_str
+from .utilities import encode_jpeg, env_bool, env_float, env_int, env_str
 from .face_detection_worker import FaceClient, run_face_detection_consumer
 import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
@@ -222,6 +222,7 @@ def main():
     publisher = MqttPublisher.from_env()
     face_client = FaceClient(identify_url="http://10.2.1.137:8008/identify", threshold=0.40, timeout=(0.6, 1.2))
     identify_period_s = env_float("IDENTIFY_PERIOD_S", 1.0)
+    hud_enable = env_bool("HUD_ENABLE", True)
     hud_url = env_str("HUD_URL", "http://127.0.0.1:8090/hud/lines")
     hud_hz = env_float("HUD_HZ", 5.0)
     hud_max_lines = env_int("HUD_MAX_LINES", 12)
@@ -229,8 +230,9 @@ def main():
 
 
     if HTTP_SERVER:
-        hud_poller = HudPoller(url=hud_url, hz=max(0.5, hud_hz), max_lines=hud_max_lines)
-        hud_poller.start()
+        if hud_enable:
+            hud_poller = HudPoller(url=hud_url, hz=max(0.5, hud_hz), max_lines=hud_max_lines)
+            hud_poller.start()
         start_preview_server(framebuf=store, host=host, port=port, hud_poller=hud_poller, hud_quality=PREVIEW_QUALITY)
 
     if threaded_run:
