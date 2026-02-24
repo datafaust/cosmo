@@ -23,6 +23,7 @@ import json
 
 OBJ_STALE_S = 1.5   # match your server-side "freshness" window
 PREVIEW_OVERLAY = True
+PREVIEW_OVERLAY_IN_WORKER = True
 PREVIEW_QUALITY = 75
 
 ### --------------------------------------
@@ -205,21 +206,20 @@ def frame_producer(store: FrameBuffer, platf, stop: Event):
             # ---- Preview output: ONLY build overlay jpeg when preview is active ----
             if HTTP_SERVER and store.should_encode(idle_seconds=2.0):
                 out_jpg = jpg  # default: raw
+                dets, det_ts = store.get_detections()
+                det_age = (monotonic() - det_ts) if det_ts else 999.0
+                det_fresh = bool(dets) and det_age <= OBJ_STALE_S
 
-                if PREVIEW_OVERLAY:
-                    dets, det_ts = store.get_detections()
-                    det_age = (monotonic() - det_ts) if det_ts else 999.0
-                    det_fresh = bool(dets) and det_age <= OBJ_STALE_S
+                if PREVIEW_OVERLAY and not PREVIEW_OVERLAY_IN_WORKER and det_fresh:
+                    annotated = frame.copy()
+                    from .object_detection_worker import draw_labels  # minimal reuse of existing drawer
+                    draw_labels(annotated, dets)
+                    overlay_jpg = encode_jpeg(annotated, quality=PREVIEW_QUALITY)
+                    if overlay_jpg:
+                        out_jpg = overlay_jpg
 
-                    if det_fresh:
-                        annotated = frame.copy()
-                        from .object_detection_worker import draw_labels  # minimal reuse of existing drawer
-                        draw_labels(annotated, dets)
-                        overlay_jpg = encode_jpeg(annotated, quality=PREVIEW_QUALITY)
-                        if overlay_jpg:
-                            out_jpg = overlay_jpg
-
-                store.update_jpeg(out_jpg, src_frame_seq=seq)
+                if not (PREVIEW_OVERLAY and PREVIEW_OVERLAY_IN_WORKER and det_fresh):
+                    store.update_jpeg(out_jpg, src_frame_seq=seq)
             
     finally:
         close()
@@ -257,7 +257,12 @@ def main():
         # )
 
         if OBJECT_DETECTION:
-            tcons_odap = Thread(target=run_detection_consumer, args=(store, stop, platf), daemon=True)
+            tcons_odap = Thread(
+                target=run_detection_consumer,
+                args=(store, stop, platf),
+                kwargs={"http_preview": HTTP_SERVER and PREVIEW_OVERLAY, "preview_quality": PREVIEW_QUALITY},
+                daemon=True
+            )
 
         if FACE_DETECTION:
             tcons_face = Thread(target=face_detection_consumer, args=(store, face_client, stop, publisher.publish), daemon=True)
