@@ -1,3 +1,11 @@
+-- latest run threaded refactor
+-- http server on, starts with no watchers
+-- report starts before intialization so initial spike is setup
+-- after a little while one watcher joins
+-- object detection is off, face detection is on
+-- watcher leaves after 10-15 seconds
+-- main change is removal of conversion frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+
 ==== PERF CAPTURE ====
 title:      perf
 start:      2026-02-25T15:22:19-05:00
