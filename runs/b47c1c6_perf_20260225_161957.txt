@@ -1,6 +1,6 @@
 -- commit b47c1c6
--- http server is set to false
--- facial detection is on with mixed face and no face
+-- http server is set to false aka it never starts
+-- facial detection is on with mixed face and no face present
 -- started performance after initialization to not include the
 -- first spike
 -- object detection is off
