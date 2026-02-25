@@ -17,6 +17,7 @@ opencv-python-headless>=4.9,<5
 requests
 paho-mqtt
 python-dotenv
+pytest>=8,<9
 
 # facial recognition
 insightface
