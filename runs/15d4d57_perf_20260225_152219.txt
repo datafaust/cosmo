@@ -5,6 +5,7 @@
 -- object detection is off, face detection is on
 -- watcher leaves after 10-15 seconds
 -- main change is removal of conversion frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+-- commit: 15d4d57
 
 ==== PERF CAPTURE ====
 title:      perf

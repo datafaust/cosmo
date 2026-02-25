@@ -1,3 +1,12 @@
+--commit 1b09a0f
+--Gated preview overlay to active watchers and 
+--throttled overlay encode with reuse of the last overlay JPEG.
+-- face detection is on
+-- http server is on
+-- object deteciton is off
+-- first 30 seconds include initialization no watchers
+-- second 30 seconds include 1 watcher
+
 ==== PERF CAPTURE ====
 title:      perf
 start:      2026-02-25T15:41:19-05:00
