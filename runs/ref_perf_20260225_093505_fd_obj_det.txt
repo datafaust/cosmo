@@ -1,3 +1,5 @@
+-- refactor with no http server, face detection and object detection on
+
 ==== PERF CAPTURE ====
 title:      perf
 start:      2026-02-25T09:35:05-05:00
