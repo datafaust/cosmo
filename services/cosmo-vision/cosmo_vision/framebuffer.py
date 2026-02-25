@@ -28,8 +28,10 @@ class FrameBuffer:
         self.seq = 0
         self.jpg_src_frame_seq = 0
         self._dets_lock = Lock()
-        self._dets: List[CosmoDetection] = []
-        self._dets_ts = 0.0  # monotonic timestamp when dets were updated
+        self._face_dets: List[CosmoDetection] = []
+        self._face_dets_ts = 0.0
+        self._object_dets: List[CosmoDetection] = []
+        self._object_dets_ts = 0.0
 
         self.watchers = 0
         self.last_access = monotonic()
@@ -62,14 +64,34 @@ class FrameBuffer:
             f = self._frames[-1]
             return f.jpg_bytes, self.frame_seq
         
-    def update_detections(self, dets: List["CosmoDetection"], *, ts: Optional[float] = None) -> None:
+    def update_face_detections(self, dets: List["CosmoDetection"], *, ts: Optional[float] = None) -> None:
         with self._dets_lock:
-            self._dets = list(dets or [])
-            self._dets_ts = monotonic() if ts is None else float(ts)
+            self._face_dets = list(dets or [])
+            self._face_dets_ts = monotonic() if ts is None else float(ts)
 
+    def get_face_detections(self) -> Tuple[List["CosmoDetection"], float]:
+        with self._dets_lock:
+            return list(self._face_dets), float(self._face_dets_ts)
+
+    def update_object_detections(self, dets: List["CosmoDetection"], *, ts: Optional[float] = None) -> None:
+        with self._dets_lock:
+            self._object_dets = list(dets or [])
+            self._object_dets_ts = monotonic() if ts is None else float(ts)
+
+    def get_object_detections(self) -> Tuple[List["CosmoDetection"], float]:
+        with self._dets_lock:
+            return list(self._object_dets), float(self._object_dets_ts)
+
+    # Backward compatibility shim: returns merged detections.
+    def update_detections(self, dets: List["CosmoDetection"], *, ts: Optional[float] = None) -> None:
+        self.update_face_detections(dets, ts=ts)
+
+    # Backward compatibility shim: returns merged detections.
     def get_detections(self) -> Tuple[List["CosmoDetection"], float]:
         with self._dets_lock:
-            return list(self._dets), float(self._dets_ts)
+            merged = list(self._face_dets) + list(self._object_dets)
+            ts = max(float(self._face_dets_ts), float(self._object_dets_ts))
+            return merged, ts
 
     # http server related methods ------
     def touch(self):
@@ -115,4 +137,3 @@ class CosmoDetection:
     label: str
     score: float
     box: ObjBBOX
-

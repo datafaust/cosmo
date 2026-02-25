@@ -108,7 +108,7 @@ def detection_consumer(
         if not pacer.wait(stop):
             break
         if enabled_fn is not None and not enabled_fn():
-            store.update_detections([], ts=monotonic())
+            store.update_object_detections([], ts=monotonic())
             continue
 
         jpg, seq = store.read_latest_jpeg()
@@ -128,7 +128,7 @@ def detection_consumer(
             dets = parse_server_dets(dets_json)
 
             # publish to shared store for preview overlay
-            store.update_detections(dets, ts=monotonic())
+            store.update_object_detections(dets, ts=monotonic())
             if http_preview and dets and store.should_encode(idle_seconds=2.0):
                 overlay_jpg = overlay_jpeg(jpg, dets, quality=preview_quality)
                 if overlay_jpg:
@@ -136,10 +136,10 @@ def detection_consumer(
 
         except requests.exceptions.Timeout:
             log.warning("Detection request timed out")
-            store.update_detections([], ts=monotonic())
+            store.update_object_detections([], ts=monotonic())
         except requests.exceptions.RequestException as e:
             log.warning("detection request failed: %s", e)
-            store.update_detections([], ts=monotonic())
+            store.update_object_detections([], ts=monotonic())
 
         # # -------- IF REMOTE FRAME MUST BE JPEG TO TRANSMIT ------
         # f, seq = store.wait_latest_frame(last, timeout=0.5)

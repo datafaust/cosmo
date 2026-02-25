@@ -135,18 +135,26 @@ def frame_producer(
             # ---- Preview output: ONLY build overlay jpeg when preview is active ----
             if vision_http_server and store.should_encode(idle_seconds=2.0):
                 out_jpg = jpg  # default: raw
-                dets, det_ts = store.get_detections()
-                det_age = (monotonic() - det_ts) if det_ts else 999.0
-                det_fresh = bool(dets) and det_age <= vision_obj_stale_s
+                face_dets, face_ts = store.get_face_detections()
+                obj_dets, obj_ts = store.get_object_detections()
 
-                if vision_preview_overlay and not vision_preview_overlay_in_worker and det_fresh:
+                face_age = (monotonic() - face_ts) if face_ts else 999.0
+                obj_age = (monotonic() - obj_ts) if obj_ts else 999.0
+                face_fresh = bool(face_dets) and face_age <= vision_obj_stale_s
+                obj_fresh = bool(obj_dets) and obj_age <= vision_obj_stale_s
+                any_fresh = face_fresh or obj_fresh
+
+                if vision_preview_overlay and not vision_preview_overlay_in_worker and any_fresh:
                     annotated = frame.copy()
-                    draw_labels(annotated, dets)
+                    if face_fresh:
+                        draw_labels(annotated, face_dets)
+                    if obj_fresh:
+                        draw_labels(annotated, obj_dets)
                     overlay_jpg = encode_jpeg(annotated, quality=vision_preview_quality)
                     if overlay_jpg:
                         out_jpg = overlay_jpg
 
-                if not (vision_preview_overlay and vision_preview_overlay_in_worker and det_fresh):
+                if not (vision_preview_overlay and vision_preview_overlay_in_worker and any_fresh):
                     store.update_jpeg(out_jpg, src_frame_seq=seq)
             
     finally:
