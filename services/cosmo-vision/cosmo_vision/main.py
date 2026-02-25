@@ -201,7 +201,7 @@ def main():
     default_face_detection = env_bool("VISION_FACE_DETECTION", True)
     ap.add_argument("--face-detection", action=argparse.BooleanOptionalAction, default=default_face_detection)
 
-    default_object_detection = env_bool("VISION_OBJECT_DETECTION", True)
+    default_object_detection = env_bool("VISION_OBJECT_DETECTION", False)
     ap.add_argument("--object-detection", action=argparse.BooleanOptionalAction, default=default_object_detection)
 
     args = ap.parse_args()
