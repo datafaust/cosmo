@@ -1,3 +1,11 @@
+-- commit ff697aa
+-- http server is set to true aka server starts
+-- facial detection is on with mixed face and no face present
+-- started performance after initialization to not include the
+-- first spike
+-- object detection is off
+-- 1 watcher entire time
+
 ==== PERF CAPTURE ====
 title:      perf
 start:      2026-02-25T16:34:36-05:00

@@ -4,7 +4,7 @@
 -- started performance after initialization to not include the
 -- first spike
 -- object detection is off
--- no watcher
+-- no watcher entire time
 
 ==== PERF CAPTURE ====
 title:      perf
