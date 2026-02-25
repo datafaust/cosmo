@@ -20,18 +20,29 @@ import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
 import os
 import json
+import argparse
 
 
-OBJ_STALE_S = 1.5   # match your server-side "freshness" window
-PREVIEW_OVERLAY = True
-PREVIEW_OVERLAY_IN_WORKER = True
-PREVIEW_QUALITY = 75
-HTTP_SERVER = True
+VISION_OBJ_STALE_S = 1.5   # match your server-side "freshness" window
+VISION_PREVIEW_OVERLAY = True
+VISION_PREVIEW_OVERLAY_IN_WORKER = True
+VISION_PREVIEW_QUALITY = 75
+VISION_HTTP_SERVER = True
+threaded_run = True
+OBJECT_DETECTION = False
+FACE_DETECTION = True
 
 ### --------------------------------------
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("vision")
 platf = platform.system()
+
+if platf == "Linux":
+    host = "0.0.0.0"
+else:
+    host = "127.0.0.1"
+port = 8000
+
 
 
 
@@ -146,12 +157,6 @@ def make_camera_capture(platf):
 
 
 
-if platf == "Linux":
-    host = "0.0.0.0"
-else:
-    host = "127.0.0.1"
-port = 8000
-
 
 
 
@@ -191,35 +196,60 @@ def frame_producer(store: FrameBuffer, platf, stop: Event, camera_rgb_to_bgr: bo
             )
 
             # ---- Preview output: ONLY build overlay jpeg when preview is active ----
-            if HTTP_SERVER and store.should_encode(idle_seconds=2.0):
+            if VISION_HTTP_SERVER and store.should_encode(idle_seconds=2.0):
                 out_jpg = jpg  # default: raw
                 dets, det_ts = store.get_detections()
                 det_age = (monotonic() - det_ts) if det_ts else 999.0
-                det_fresh = bool(dets) and det_age <= OBJ_STALE_S
+                det_fresh = bool(dets) and det_age <= VISION_OBJ_STALE_S
 
-                if PREVIEW_OVERLAY and not PREVIEW_OVERLAY_IN_WORKER and det_fresh:
+                if VISION_PREVIEW_OVERLAY and not VISION_PREVIEW_OVERLAY_IN_WORKER and det_fresh:
                     annotated = frame.copy()
                     from .object_detection_worker import draw_labels  # minimal reuse of existing drawer
                     draw_labels(annotated, dets)
-                    overlay_jpg = encode_jpeg(annotated, quality=PREVIEW_QUALITY)
+                    overlay_jpg = encode_jpeg(annotated, quality=VISION_PREVIEW_QUALITY)
                     if overlay_jpg:
                         out_jpg = overlay_jpg
 
-                if not (PREVIEW_OVERLAY and PREVIEW_OVERLAY_IN_WORKER and det_fresh):
+                if not (VISION_PREVIEW_OVERLAY and VISION_PREVIEW_OVERLAY_IN_WORKER and det_fresh):
                     store.update_jpeg(out_jpg, src_frame_seq=seq)
             
     finally:
         close()
 
 
-threaded_run = True
-OBJECT_DETECTION = False
-FACE_DETECTION = True
+
 
 
 def main():
     load_dotenv("config.env", override=False)
 
+    ap = argparse.ArgumentParser()
+
+    # argument reading with env defaults ---------
+    default_http = env_bool("VISION_HTTP_SERVER", True)
+    ap.add_argument("--httpserver", action=argparse.BooleanOptionalAction, default=default_http)
+
+    default_vision_preview_overlay = env_bool("VISION_PREVIEW_OVERLAY", True)
+    ap.add_argument("--vision-preview-overlay", action=argparse.BooleanOptionalAction, default=default_vision_preview_overlay)
+
+    default_vision_preview_overlay_worker = env_bool("VISION_PREVIEW_OVERLAY_IN_WORKER", True)
+    ap.add_argument("--vision-preview-overlay-in-worker", action=argparse.BooleanOptionalAction, default=default_vision_preview_overlay_worker) 
+
+    default_vision_preview_quality = env_int("VISION_PREVIEW_QUALITY", 75)
+    ap.add_argument("--vision-preview-quality", type=int, default=default_vision_preview_quality)
+
+    default_vision_obj_stale_s = env_float("VISION_OBJ_STALE_S", 1.5)
+    ap.add_argument("--vision-obj-stale-s", type=float, default=default_vision_obj_stale_s)
+
+    args = ap.parse_args()
+
+    vision_http_server = args.httpserver
+    vision_preview_overlay = args.vision_preview_overlay
+    vision_preview_overlay_in_worker = args.vision_preview_overlay_in_worker
+    vision_preview_quality = args.vision_preview_quality
+    vision_obj_stale_s = args.vision_obj_stale_s
+
+    # --------- Initialization ---------
     store = FrameBuffer()
     stop = Event()
 
@@ -234,11 +264,11 @@ def main():
     hud_poller = None
 
 
-    if HTTP_SERVER:
+    if VISION_HTTP_SERVER:
         if hud_enable:
             hud_poller = HudPoller(url=hud_url, hz=max(0.5, hud_hz), max_lines=hud_max_lines)
             hud_poller.start()
-        start_preview_server(framebuf=store, host=host, port=port, hud_poller=hud_poller, hud_quality=PREVIEW_QUALITY)
+        start_preview_server(framebuf=store, host=host, port=port, hud_poller=hud_poller, hud_quality=VISION_PREVIEW_QUALITY)
 
     if threaded_run:
 
@@ -257,7 +287,7 @@ def main():
             tcons_odap = Thread(
                 target=run_detection_consumer,
                 args=(store, stop, platf),
-                kwargs={"http_preview": HTTP_SERVER and PREVIEW_OVERLAY, "preview_quality": PREVIEW_QUALITY},
+                kwargs={"http_preview": VISION_HTTP_SERVER and VISION_PREVIEW_OVERLAY, "VISION_PREVIEW_QUALITY": VISION_PREVIEW_QUALITY},
                 daemon=True
             )
 
@@ -266,8 +296,8 @@ def main():
                 target=run_face_detection_consumer,
                 args=(store, face_client, stop, publisher.publish),
                 kwargs={
-                    "http_preview": HTTP_SERVER and PREVIEW_OVERLAY and PREVIEW_OVERLAY_IN_WORKER,
-                    "preview_quality": PREVIEW_QUALITY,
+                    "http_preview": VISION_HTTP_SERVER and VISION_PREVIEW_OVERLAY and VISION_PREVIEW_OVERLAY_IN_WORKER,
+                    "VISION_PREVIEW_QUALITY": VISION_PREVIEW_QUALITY,
                     "identify_period_s": identify_period_s,
                 },
                 daemon=True,
@@ -296,7 +326,7 @@ def main():
         sleep(1.0)
 
     else:
-        start_preview_server(store, host, port, hud_poller=hud_poller, hud_quality=PREVIEW_QUALITY).serve_forever()
+        start_preview_server(store, host, port, hud_poller=hud_poller, hud_quality=VISION_PREVIEW_QUALITY).serve_forever()
 
 
 
