@@ -201,6 +201,11 @@ def main():
     default_face_on = args.face_detection
     default_object_on = args.object_detection
 
+    # Keep preview overlay single-writer to avoid pulse/blink when both workers run.
+    if vision_preview_overlay_in_worker:
+        log.info("forcing VISION_PREVIEW_OVERLAY_IN_WORKER=0 (single-writer preview overlay)")
+    vision_preview_overlay_in_worker = False
+
     # --------- Initialization ---------
     store = FrameBuffer()
     stop = Event()
