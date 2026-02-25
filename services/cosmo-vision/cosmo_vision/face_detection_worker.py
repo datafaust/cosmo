@@ -241,7 +241,7 @@ def face_detection_consumer(
             break
         if enabled_fn is not None and not enabled_fn():
             tracks.clear()
-            store.update_detections([], ts=monotonic())
+            store.update_face_detections([], ts=monotonic())
             continue
 
         # Pacer is the clock; keep this wait short so it doesn't defeat pacing
@@ -274,7 +274,7 @@ def face_detection_consumer(
         try:
             dets = face_client.detect_identify(frame_jpg)
         except Exception:
-            store.update_detections([], ts=now_mono)
+            store.update_face_detections([], ts=now_mono)
             for tr in tracks.values():
                 if (now_mono - tr.last_good_name_time) > latch_hold:
                     tr.name = "unknown"
@@ -285,7 +285,7 @@ def face_detection_consumer(
         h, w = img.shape[:2]
         det_identity = collect_face_identity(dets, w=w, h=h)
         if not det_identity:
-            store.update_detections([], ts=now_mono)
+            store.update_face_detections([], ts=now_mono)
             continue
         det_bboxes = [d["bbox"] for d in det_identity]
 
@@ -345,7 +345,7 @@ def face_detection_consumer(
                     tr.confirm_hits = 0
 
         overlay_dets = _to_overlay_dets(det_to_track, tracks)
-        store.update_detections(overlay_dets, ts=now_mono)
+        store.update_face_detections(overlay_dets, ts=now_mono)
         if http_preview and overlay_dets and store.should_encode(idle_seconds=2.0):
             overlay_jpg = overlay_jpeg(frame_jpg, overlay_dets, quality=preview_quality)
             if overlay_jpg:
