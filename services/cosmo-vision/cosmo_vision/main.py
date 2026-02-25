@@ -23,11 +23,6 @@ import json
 import argparse
 
 
-VISION_OBJ_STALE_S = 1.5   # match your server-side "freshness" window
-VISION_PREVIEW_OVERLAY = True
-VISION_PREVIEW_OVERLAY_IN_WORKER = True
-VISION_PREVIEW_QUALITY = 75
-VISION_HTTP_SERVER = True
 threaded_run = True
 OBJECT_DETECTION = False
 FACE_DETECTION = True
@@ -160,7 +155,17 @@ def make_camera_capture(platf):
 
 
 
-def frame_producer(store: FrameBuffer, platf, stop: Event, camera_rgb_to_bgr: bool = True):
+def frame_producer(
+    store: FrameBuffer,
+    platf,
+    stop: Event,
+    camera_rgb_to_bgr: bool = True,
+    vision_http_server: bool = True,
+    vision_preview_overlay: bool = True,
+    vision_preview_overlay_in_worker: bool = True,
+    vision_preview_quality: int = 75,
+    vision_obj_stale_s: float = 1.5,
+):
     frame_id = 0
     perf = Perf()
     t0 = monotonic()
@@ -196,21 +201,21 @@ def frame_producer(store: FrameBuffer, platf, stop: Event, camera_rgb_to_bgr: bo
             )
 
             # ---- Preview output: ONLY build overlay jpeg when preview is active ----
-            if VISION_HTTP_SERVER and store.should_encode(idle_seconds=2.0):
+            if vision_http_server and store.should_encode(idle_seconds=2.0):
                 out_jpg = jpg  # default: raw
                 dets, det_ts = store.get_detections()
                 det_age = (monotonic() - det_ts) if det_ts else 999.0
-                det_fresh = bool(dets) and det_age <= VISION_OBJ_STALE_S
+                det_fresh = bool(dets) and det_age <= vision_obj_stale_s
 
-                if VISION_PREVIEW_OVERLAY and not VISION_PREVIEW_OVERLAY_IN_WORKER and det_fresh:
+                if vision_preview_overlay and not vision_preview_overlay_in_worker and det_fresh:
                     annotated = frame.copy()
                     from .object_detection_worker import draw_labels  # minimal reuse of existing drawer
                     draw_labels(annotated, dets)
-                    overlay_jpg = encode_jpeg(annotated, quality=VISION_PREVIEW_QUALITY)
+                    overlay_jpg = encode_jpeg(annotated, quality=vision_preview_quality)
                     if overlay_jpg:
                         out_jpg = overlay_jpg
 
-                if not (VISION_PREVIEW_OVERLAY and VISION_PREVIEW_OVERLAY_IN_WORKER and det_fresh):
+                if not (vision_preview_overlay and vision_preview_overlay_in_worker and det_fresh):
                     store.update_jpeg(out_jpg, src_frame_seq=seq)
             
     finally:
@@ -264,17 +269,27 @@ def main():
     hud_poller = None
 
 
-    if VISION_HTTP_SERVER:
+    if vision_http_server:
         if hud_enable:
             hud_poller = HudPoller(url=hud_url, hz=max(0.5, hud_hz), max_lines=hud_max_lines)
             hud_poller.start()
-        start_preview_server(framebuf=store, host=host, port=port, hud_poller=hud_poller, hud_quality=VISION_PREVIEW_QUALITY)
+        start_preview_server(framebuf=store, host=host, port=port, hud_poller=hud_poller, hud_quality=vision_preview_quality)
 
     if threaded_run:
 
         tprod = Thread(
             target=frame_producer,
-            args=(store, platf, stop, camera_rgb_to_bgr),
+            args=(
+                store,
+                platf,
+                stop,
+                camera_rgb_to_bgr,
+                vision_http_server,
+                vision_preview_overlay,
+                vision_preview_overlay_in_worker,
+                vision_preview_quality,
+                vision_obj_stale_s,
+            ),
             daemon=False
         )
         # tcons_dummy = Thread(
@@ -287,7 +302,7 @@ def main():
             tcons_odap = Thread(
                 target=run_detection_consumer,
                 args=(store, stop, platf),
-                kwargs={"http_preview": VISION_HTTP_SERVER and VISION_PREVIEW_OVERLAY, "VISION_PREVIEW_QUALITY": VISION_PREVIEW_QUALITY},
+                kwargs={"http_preview": vision_http_server and vision_preview_overlay, "preview_quality": vision_preview_quality},
                 daemon=True
             )
 
@@ -296,8 +311,8 @@ def main():
                 target=run_face_detection_consumer,
                 args=(store, face_client, stop, publisher.publish),
                 kwargs={
-                    "http_preview": VISION_HTTP_SERVER and VISION_PREVIEW_OVERLAY and VISION_PREVIEW_OVERLAY_IN_WORKER,
-                    "VISION_PREVIEW_QUALITY": VISION_PREVIEW_QUALITY,
+                    "http_preview": vision_http_server and vision_preview_overlay and vision_preview_overlay_in_worker,
+                    "preview_quality": vision_preview_quality,
                     "identify_period_s": identify_period_s,
                 },
                 daemon=True,
@@ -326,7 +341,7 @@ def main():
         sleep(1.0)
 
     else:
-        start_preview_server(store, host, port, hud_poller=hud_poller, hud_quality=VISION_PREVIEW_QUALITY).serve_forever()
+        start_preview_server(store, host, port, hud_poller=hud_poller, hud_quality=vision_preview_quality).serve_forever()
 
 
 
