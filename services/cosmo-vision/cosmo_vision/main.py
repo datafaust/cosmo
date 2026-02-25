@@ -94,7 +94,6 @@ def frame_producer(
     camera_rgb_to_bgr: bool = True,
     vision_http_server: bool = True,
     vision_preview_overlay: bool = True,
-    vision_preview_overlay_in_worker: bool = True,
     vision_preview_quality: int = 75,
     vision_obj_stale_s: float = 1.5,
 ):
@@ -144,7 +143,7 @@ def frame_producer(
                 obj_fresh = bool(obj_dets) and obj_age <= vision_obj_stale_s
                 any_fresh = face_fresh or obj_fresh
 
-                if vision_preview_overlay and not vision_preview_overlay_in_worker and any_fresh:
+                if vision_preview_overlay and any_fresh:
                     annotated = frame.copy()
                     if face_fresh:
                         draw_labels(annotated, face_dets)
@@ -154,8 +153,7 @@ def frame_producer(
                     if overlay_jpg:
                         out_jpg = overlay_jpg
 
-                if not (vision_preview_overlay and vision_preview_overlay_in_worker and any_fresh):
-                    store.update_jpeg(out_jpg, src_frame_seq=seq)
+                store.update_jpeg(out_jpg, src_frame_seq=seq)
             
     finally:
         close()
@@ -176,9 +174,6 @@ def main():
     default_vision_preview_overlay = env_bool("VISION_PREVIEW_OVERLAY", True)
     ap.add_argument("--vision-preview-overlay", action=argparse.BooleanOptionalAction, default=default_vision_preview_overlay)
 
-    default_vision_preview_overlay_worker = env_bool("VISION_PREVIEW_OVERLAY_IN_WORKER", True)
-    ap.add_argument("--vision-preview-overlay-in-worker", action=argparse.BooleanOptionalAction, default=default_vision_preview_overlay_worker) 
-
     default_vision_preview_quality = env_int("VISION_PREVIEW_QUALITY", 75)
     ap.add_argument("--vision-preview-quality", type=int, default=default_vision_preview_quality)
 
@@ -195,7 +190,6 @@ def main():
 
     vision_http_server = args.httpserver
     vision_preview_overlay = args.vision_preview_overlay
-    vision_preview_overlay_in_worker = args.vision_preview_overlay_in_worker
     vision_preview_quality = args.vision_preview_quality
     vision_obj_stale_s = args.vision_obj_stale_s
     default_face_on = args.face_detection
@@ -253,7 +247,6 @@ def main():
                 camera_rgb_to_bgr,
                 vision_http_server,
                 vision_preview_overlay,
-                vision_preview_overlay_in_worker,
                 vision_preview_quality,
                 vision_obj_stale_s,
             ),
@@ -269,8 +262,6 @@ def main():
             target=run_detection_consumer,
             args=(store, stop, platf),
             kwargs={
-                "http_preview": vision_http_server and vision_preview_overlay,
-                "preview_quality": vision_preview_quality,
                 "enabled_fn": obj_enable.is_set,
             },
             daemon=True,
@@ -280,8 +271,6 @@ def main():
             target=run_face_detection_consumer,
             args=(store, face_client, stop, bus.publish),
             kwargs={
-                "http_preview": vision_http_server and vision_preview_overlay and vision_preview_overlay_in_worker,
-                "preview_quality": vision_preview_quality,
                 "identify_period_s": identify_period_s,
                 "enabled_fn": face_enable.is_set,
             },

@@ -7,7 +7,7 @@ from .framebuffer import FrameBuffer, CosmoDetection, ObjBBOX
 from time import perf_counter, monotonic, sleep
 import platform
 import requests
-from .utilities import Pacer, overlay_jpeg
+from .utilities import Pacer
 from typing import Callable, Optional
 
 platf = platform.system()
@@ -96,8 +96,6 @@ def detection_consumer(
     detector,
     platf,
     *,
-    http_preview: bool = False,
-    preview_quality: int = 75,
     enabled_fn: Optional[Callable[[], bool]] = None,
 ):
     pacer = Pacer(det_period)
@@ -129,10 +127,6 @@ def detection_consumer(
 
             # publish to shared store for preview overlay
             store.update_object_detections(dets, ts=monotonic())
-            if http_preview and dets and store.should_encode(idle_seconds=2.0):
-                overlay_jpg = overlay_jpeg(jpg, dets, quality=preview_quality)
-                if overlay_jpg:
-                    store.update_jpeg(overlay_jpg, src_frame_seq=seq)
 
         except requests.exceptions.Timeout:
             log.warning("Detection request timed out")
@@ -193,8 +187,6 @@ def run_detection_consumer(
     stop: Event,
     platf: str,
     *,
-    http_preview: bool = False,
-    preview_quality: int = 75,
     enabled_fn: Optional[Callable[[], bool]] = None,
 ):
     with mp.tasks.vision.ObjectDetector.create_from_options(options) as detector:
@@ -203,7 +195,5 @@ def run_detection_consumer(
             stop,
             detector,
             platf,
-            http_preview=http_preview,
-            preview_quality=preview_quality,
             enabled_fn=enabled_fn,
         )
