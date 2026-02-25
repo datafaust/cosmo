@@ -220,6 +220,7 @@ def face_detection_consumer(
     http_preview: bool = False,
     preview_quality: int = 75,
     identify_period_s: float = 1.0,
+    enabled_fn: Optional[Callable[[], bool]] = None,
 ):
     tracks: Dict[int, Track] = {}
     next_track_id = 1
@@ -238,6 +239,10 @@ def face_detection_consumer(
     while not stop.is_set():
         if not pacer.wait(stop):
             break
+        if enabled_fn is not None and not enabled_fn():
+            tracks.clear()
+            store.update_detections([], ts=monotonic())
+            continue
 
         # Pacer is the clock; keep this wait short so it doesn't defeat pacing
         frame, seq = store.wait_latest_frame(last_seq, timeout=0.05)
@@ -356,6 +361,7 @@ def run_face_detection_consumer(
     http_preview: bool = False,
     preview_quality: int = 75,
     identify_period_s: float = 1.0,
+    enabled_fn: Optional[Callable[[], bool]] = None,
 ):
     try:
         face_detection_consumer(
@@ -366,6 +372,7 @@ def run_face_detection_consumer(
             http_preview=http_preview,
             preview_quality=preview_quality,
             identify_period_s=identify_period_s,
+            enabled_fn=enabled_fn,
         )
     except Exception as e:
         print(f"Face detection consumer error: {e}")

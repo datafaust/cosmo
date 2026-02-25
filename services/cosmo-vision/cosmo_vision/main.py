@@ -4,30 +4,23 @@ import cv2
 import logging
 import platform
 from threading import Event, Thread
-from collections import deque
 from time import monotonic, sleep, perf_counter
-import mediapipe as mp
 from .framebuffer import FrameBuffer, Frame
 from .serve_http import start_preview_server
 from .hud import HudPoller
 from .perf import Perf
 from .object_detection_worker import calculate_frame_ts, run_detection_consumer
-from typing import Callable, Optional
-import numpy as np
-from .utilities import encode_jpeg, env_bool, env_float, env_int, env_str
+from typing import Dict, Any
+from .utilities import draw_labels, encode_jpeg, env_bool, env_float, env_int, env_str
 from .face_detection_worker import FaceClient, run_face_detection_consumer
-import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
-import os
-import json
 import argparse
-from mqttbus import MqttPublisher
-from dataclasses import dataclass
+from .mqttbus import MqttBus
+from .modestate import ModeState, VisionMode
+import threading
 
 
 threaded_run = True
-OBJECT_DETECTION = False
-FACE_DETECTION = True
 
 ### --------------------------------------
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -48,13 +41,6 @@ port = 8000
 #         if f is None:
 #             continue
 #         last = seq
-
-# ---------------- MQTT helpers ----------------
-
-
-from typing import Optional, Dict, Any, Tuple
-import threading
-
 
 # main run for now ----
 if platf == "Linux":
@@ -155,7 +141,6 @@ def frame_producer(
 
                 if vision_preview_overlay and not vision_preview_overlay_in_worker and det_fresh:
                     annotated = frame.copy()
-                    from .object_detection_worker import draw_labels  # minimal reuse of existing drawer
                     draw_labels(annotated, dets)
                     overlay_jpg = encode_jpeg(annotated, quality=vision_preview_quality)
                     if overlay_jpg:
@@ -192,6 +177,12 @@ def main():
     default_vision_obj_stale_s = env_float("VISION_OBJ_STALE_S", 1.5)
     ap.add_argument("--vision-obj-stale-s", type=float, default=default_vision_obj_stale_s)
 
+    default_face_detection = env_bool("VISION_FACE_DETECTION", True)
+    ap.add_argument("--face-detection", action=argparse.BooleanOptionalAction, default=default_face_detection)
+
+    default_object_detection = env_bool("VISION_OBJECT_DETECTION", False)
+    ap.add_argument("--object-detection", action=argparse.BooleanOptionalAction, default=default_object_detection)
+
     args = ap.parse_args()
 
     vision_http_server = args.httpserver
@@ -199,12 +190,14 @@ def main():
     vision_preview_overlay_in_worker = args.vision_preview_overlay_in_worker
     vision_preview_quality = args.vision_preview_quality
     vision_obj_stale_s = args.vision_obj_stale_s
+    default_face_on = args.face_detection
+    default_object_on = args.object_detection
 
     # --------- Initialization ---------
     store = FrameBuffer()
     stop = Event()
 
-    publisher = MqttPublisher.from_env()
+    bus = MqttBus.from_env()
     face_client = FaceClient(identify_url="http://10.2.1.137:8008/identify", threshold=0.40, timeout=(0.6, 1.2))
     identify_period_s = env_float("IDENTIFY_PERIOD_S", 1.0)
     camera_rgb_to_bgr = env_bool("PICAMERA_RGB_TO_BGR", True)
@@ -213,6 +206,26 @@ def main():
     hud_hz = env_float("HUD_HZ", 5.0)
     hud_max_lines = env_int("HUD_MAX_LINES", 12)
     hud_poller = None
+    mode_state = ModeState(
+        VisionMode(
+            enabled=(default_face_on or default_object_on),
+            mode=("search" if default_object_on else "face" if default_face_on else "idle"),
+        )
+    )
+    face_enable = threading.Event()
+    obj_enable = threading.Event()
+    (face_enable.set() if default_face_on else face_enable.clear())
+    (obj_enable.set() if default_object_on else obj_enable.clear())
+
+    def handle_mode_message(p: Dict[str, Any]):
+        m = mode_state.update_from_payload(p)
+        obj_on = bool(p.get("object_detection", m.enabled and (m.mode.lower() == "search")))
+        face_on = bool(p.get("face_detection", m.enabled))
+        (obj_enable.set() if obj_on else obj_enable.clear())
+        (face_enable.set() if face_on else face_enable.clear())
+        log.info("mode=%s enabled=%s face=%s object=%s", m.mode, m.enabled, face_on, obj_on)
+
+    bus.subscribe("vision_mode", handle_mode_message)
 
 
     if vision_http_server:
@@ -244,34 +257,34 @@ def main():
         #     daemon=True
         # )
 
-        if OBJECT_DETECTION:
-            tcons_odap = Thread(
-                target=run_detection_consumer,
-                args=(store, stop, platf),
-                kwargs={"http_preview": vision_http_server and vision_preview_overlay, "preview_quality": vision_preview_quality},
-                daemon=True
-            )
+        tcons_odap = Thread(
+            target=run_detection_consumer,
+            args=(store, stop, platf),
+            kwargs={
+                "http_preview": vision_http_server and vision_preview_overlay,
+                "preview_quality": vision_preview_quality,
+                "enabled_fn": obj_enable.is_set,
+            },
+            daemon=True,
+        )
 
-        if FACE_DETECTION:
-            tcons_face = Thread(
-                target=run_face_detection_consumer,
-                args=(store, face_client, stop, publisher.publish),
-                kwargs={
-                    "http_preview": vision_http_server and vision_preview_overlay and vision_preview_overlay_in_worker,
-                    "preview_quality": vision_preview_quality,
-                    "identify_period_s": identify_period_s,
-                },
-                daemon=True,
-            )
+        tcons_face = Thread(
+            target=run_face_detection_consumer,
+            args=(store, face_client, stop, bus.publish),
+            kwargs={
+                "http_preview": vision_http_server and vision_preview_overlay and vision_preview_overlay_in_worker,
+                "preview_quality": vision_preview_quality,
+                "identify_period_s": identify_period_s,
+                "enabled_fn": face_enable.is_set,
+            },
+            daemon=True,
+        )
 
         tprod.start()
         #tcons_dummy.start()
         
-        if OBJECT_DETECTION:
-            tcons_odap.start()
-
-        if FACE_DETECTION:
-            tcons_face.start()
+        tcons_odap.start()
+        tcons_face.start()
 
         try:
             while tprod.is_alive():
@@ -283,6 +296,7 @@ def main():
         finally:
             if hud_poller is not None:
                 hud_poller.stop()
+            bus.close()
 
         sleep(1.0)
 

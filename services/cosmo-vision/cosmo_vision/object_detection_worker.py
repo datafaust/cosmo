@@ -8,6 +8,7 @@ from time import perf_counter, monotonic, sleep
 import platform
 import requests
 from .utilities import Pacer, overlay_jpeg
+from typing import Callable, Optional
 
 platf = platform.system()
 
@@ -89,7 +90,16 @@ timeout_s = 2.0
 # detection consumer
 # 1. must accept a detector object (mediapipe or whatever)
 # 2. while loop or not stop runs detections
-def detection_consumer(store: FrameBuffer, stop: Event, detector, platf, *, http_preview: bool = False, preview_quality: int = 75):
+def detection_consumer(
+    store: FrameBuffer,
+    stop: Event,
+    detector,
+    platf,
+    *,
+    http_preview: bool = False,
+    preview_quality: int = 75,
+    enabled_fn: Optional[Callable[[], bool]] = None,
+):
     pacer = Pacer(det_period)
 
     last_seq = -1  # <-- persist across iterations
@@ -97,6 +107,9 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf, *, http
     while not stop.is_set():
         if not pacer.wait(stop):
             break
+        if enabled_fn is not None and not enabled_fn():
+            store.update_detections([], ts=monotonic())
+            continue
 
         jpg, seq = store.read_latest_jpeg()
 
@@ -175,6 +188,22 @@ def detection_consumer(store: FrameBuffer, stop: Event, detector, platf, *, http
         ##### ------------------REMOTE OR LOCAL -------------------------------------------
 
 
-def run_detection_consumer(store: FrameBuffer, stop: Event, platf: str, *, http_preview: bool = False, preview_quality: int = 75):
+def run_detection_consumer(
+    store: FrameBuffer,
+    stop: Event,
+    platf: str,
+    *,
+    http_preview: bool = False,
+    preview_quality: int = 75,
+    enabled_fn: Optional[Callable[[], bool]] = None,
+):
     with mp.tasks.vision.ObjectDetector.create_from_options(options) as detector:
-        detection_consumer(store, stop, detector, platf, http_preview=http_preview, preview_quality=preview_quality)
+        detection_consumer(
+            store,
+            stop,
+            detector,
+            platf,
+            http_preview=http_preview,
+            preview_quality=preview_quality,
+            enabled_fn=enabled_fn,
+        )
