@@ -84,7 +84,9 @@ def encode_jpeg(frame_bgr: np.ndarray, quality: int = 80) -> Optional[bytes]:
     ok, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
     return buf.tobytes() if ok else None
 
-def draw_labels(frame, frame_dets, add_border=False):
+# FOR NOW: ADDED add_border = True to draw_labels to make text more readable on varied backgrounds.
+# Trickles to overlay_jpeg, potentially elevate to overlay_jpeg for better control
+def draw_labels(frame, frame_dets, add_border=True):
     for det in frame_dets:
         x1, y1, x2, y2 = det.box.x1, det.box.y1, det.box.x2, det.box.y2
 
