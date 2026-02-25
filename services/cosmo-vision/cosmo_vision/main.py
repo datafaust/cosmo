@@ -155,7 +155,7 @@ port = 8000
 
 
 
-def frame_producer(store: FrameBuffer, platf, stop: Event, camera_rgb_to_bgr: bool = False):
+def frame_producer(store: FrameBuffer, platf, stop: Event, camera_rgb_to_bgr: bool = True):
     frame_id = 0
     perf = Perf()
     t0 = monotonic()
@@ -168,7 +168,7 @@ def frame_producer(store: FrameBuffer, platf, stop: Event, camera_rgb_to_bgr: bo
 
             frame = read_frame()
             # Some camera stacks can yield RGB even when BGR was requested.
-            # Keep conversion opt-in to avoid extra CPU unless needed.
+            # Enabled by default for color correctness, but still configurable.
             if platf == "Linux" and camera_rgb_to_bgr:
                 frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
             t_cap1 = perf_counter()
@@ -226,7 +226,7 @@ def main():
     publisher = MqttPublisher.from_env()
     face_client = FaceClient(identify_url="http://10.2.1.137:8008/identify", threshold=0.40, timeout=(0.6, 1.2))
     identify_period_s = env_float("IDENTIFY_PERIOD_S", 1.0)
-    camera_rgb_to_bgr = env_bool("PICAMERA_RGB_TO_BGR", False)
+    camera_rgb_to_bgr = env_bool("PICAMERA_RGB_TO_BGR", True)
     hud_enable = env_bool("HUD_ENABLE", True)
     hud_url = env_str("HUD_URL", "http://127.0.0.1:8090/hud/lines")
     hud_hz = env_float("HUD_HZ", 5.0)
