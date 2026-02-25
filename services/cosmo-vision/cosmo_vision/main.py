@@ -96,11 +96,15 @@ def frame_producer(
     vision_preview_overlay: bool = True,
     vision_preview_quality: int = 75,
     vision_obj_stale_s: float = 1.5,
+    vision_overlay_hz: float = 6.0,
 ):
     frame_id = 0
     perf = Perf()
     t0 = monotonic()
     cap, read_frame, close = make_camera_capture(platf)
+    overlay_period_s = (1.0 / float(vision_overlay_hz)) if vision_overlay_hz > 0 else 0.0
+    last_overlay_t = 0.0
+    last_overlay_jpg = None
 
     try:
         while not stop.is_set():
@@ -134,24 +138,35 @@ def frame_producer(
             # ---- Preview output: ONLY build overlay jpeg when preview is active ----
             if vision_http_server and store.should_encode(idle_seconds=2.0):
                 out_jpg = jpg  # default: raw
-                face_dets, face_ts = store.get_face_detections()
-                obj_dets, obj_ts = store.get_object_detections()
+                if store.watchers > 0:
+                    face_dets, face_ts = store.get_face_detections()
+                    obj_dets, obj_ts = store.get_object_detections()
 
-                face_age = (monotonic() - face_ts) if face_ts else 999.0
-                obj_age = (monotonic() - obj_ts) if obj_ts else 999.0
-                face_fresh = bool(face_dets) and face_age <= vision_obj_stale_s
-                obj_fresh = bool(obj_dets) and obj_age <= vision_obj_stale_s
-                any_fresh = face_fresh or obj_fresh
+                    face_age = (monotonic() - face_ts) if face_ts else 999.0
+                    obj_age = (monotonic() - obj_ts) if obj_ts else 999.0
+                    face_fresh = bool(face_dets) and face_age <= vision_obj_stale_s
+                    obj_fresh = bool(obj_dets) and obj_age <= vision_obj_stale_s
+                    any_fresh = face_fresh or obj_fresh
 
-                if vision_preview_overlay and any_fresh:
-                    annotated = frame.copy()
-                    if face_fresh:
-                        draw_labels(annotated, face_dets)
-                    if obj_fresh:
-                        draw_labels(annotated, obj_dets)
-                    overlay_jpg = encode_jpeg(annotated, quality=vision_preview_quality)
-                    if overlay_jpg:
-                        out_jpg = overlay_jpg
+                    if vision_preview_overlay and any_fresh:
+                        now = monotonic()
+                        should_update = (
+                            last_overlay_jpg is None
+                            or overlay_period_s <= 0.0
+                            or (now - last_overlay_t) >= overlay_period_s
+                        )
+                        if should_update:
+                            annotated = frame.copy()
+                            if face_fresh:
+                                draw_labels(annotated, face_dets)
+                            if obj_fresh:
+                                draw_labels(annotated, obj_dets)
+                            overlay_jpg = encode_jpeg(annotated, quality=vision_preview_quality)
+                            if overlay_jpg:
+                                last_overlay_jpg = overlay_jpg
+                                last_overlay_t = now
+                        if last_overlay_jpg:
+                            out_jpg = last_overlay_jpg
 
                 store.update_jpeg(out_jpg, src_frame_seq=seq)
             
@@ -180,6 +195,9 @@ def main():
     default_vision_obj_stale_s = env_float("VISION_OBJ_STALE_S", 1.5)
     ap.add_argument("--vision-obj-stale-s", type=float, default=default_vision_obj_stale_s)
 
+    default_vision_overlay_hz = env_float("VISION_OVERLAY_HZ", 6.0)
+    ap.add_argument("--vision-overlay-hz", type=float, default=default_vision_overlay_hz)
+
     default_face_detection = env_bool("VISION_FACE_DETECTION", True)
     ap.add_argument("--face-detection", action=argparse.BooleanOptionalAction, default=default_face_detection)
 
@@ -192,6 +210,7 @@ def main():
     vision_preview_overlay = args.vision_preview_overlay
     vision_preview_quality = args.vision_preview_quality
     vision_obj_stale_s = args.vision_obj_stale_s
+    vision_overlay_hz = args.vision_overlay_hz
     default_face_on = args.face_detection
     default_object_on = args.object_detection
 
@@ -249,6 +268,7 @@ def main():
                 vision_preview_overlay,
                 vision_preview_quality,
                 vision_obj_stale_s,
+                vision_overlay_hz,
             ),
             daemon=False
         )
