@@ -168,7 +168,7 @@ def main():
     ap = argparse.ArgumentParser()
 
     # argument reading with env defaults ---------
-    default_http = env_bool("VISION_HTTP_SERVER", True)
+    default_http = env_bool("VISION_HTTP_SERVER", False)
     ap.add_argument("--httpserver", action=argparse.BooleanOptionalAction, default=default_http)
 
     default_vision_preview_overlay = env_bool("VISION_PREVIEW_OVERLAY", True)
