@@ -9,7 +9,7 @@ from time import monotonic, time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .framebuffer import CosmoDetection, FrameBuffer, ObjBBOX
-from .utilities import Pacer, encode_jpeg, overlay_jpeg
+from .utilities import Pacer, encode_jpeg
 
 
 # ---------------- Track state ----------------
@@ -217,8 +217,6 @@ def face_detection_consumer(
     stop: Event,
     publish: Callable[[str, dict], None],
     *,
-    http_preview: bool = False,
-    preview_quality: int = 75,
     identify_period_s: float = 1.0,
     enabled_fn: Optional[Callable[[], bool]] = None,
 ):
@@ -346,11 +344,6 @@ def face_detection_consumer(
 
         overlay_dets = _to_overlay_dets(det_to_track, tracks)
         store.update_face_detections(overlay_dets, ts=now_mono)
-        if http_preview and overlay_dets and store.should_encode(idle_seconds=2.0):
-            overlay_jpg = overlay_jpeg(frame_jpg, overlay_dets, quality=preview_quality)
-            if overlay_jpg:
-                store.update_jpeg(overlay_jpg, src_frame_seq=seq)
-
 
 def run_face_detection_consumer(
     store: FrameBuffer,
@@ -358,8 +351,6 @@ def run_face_detection_consumer(
     stop: Event,
     publish: Callable[[str, dict], None],
     *,
-    http_preview: bool = False,
-    preview_quality: int = 75,
     identify_period_s: float = 1.0,
     enabled_fn: Optional[Callable[[], bool]] = None,
 ):
@@ -369,8 +360,6 @@ def run_face_detection_consumer(
             face_client,
             stop,
             publish,
-            http_preview=http_preview,
-            preview_quality=preview_quality,
             identify_period_s=identify_period_s,
             enabled_fn=enabled_fn,
         )

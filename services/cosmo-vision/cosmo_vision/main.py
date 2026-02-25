@@ -262,8 +262,6 @@ def main():
             target=run_detection_consumer,
             args=(store, stop, platf),
             kwargs={
-                "http_preview": False,
-                "preview_quality": vision_preview_quality,
                 "enabled_fn": obj_enable.is_set,
             },
             daemon=True,
@@ -273,8 +271,6 @@ def main():
             target=run_face_detection_consumer,
             args=(store, face_client, stop, bus.publish),
             kwargs={
-                "http_preview": False,
-                "preview_quality": vision_preview_quality,
                 "identify_period_s": identify_period_s,
                 "enabled_fn": face_enable.is_set,
             },
