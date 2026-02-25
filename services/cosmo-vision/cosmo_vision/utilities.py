@@ -84,19 +84,59 @@ def encode_jpeg(frame_bgr: np.ndarray, quality: int = 80) -> Optional[bytes]:
     ok, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
     return buf.tobytes() if ok else None
 
-def draw_labels(frame, frame_dets):
+def draw_labels(frame, frame_dets, add_border=False):
     for det in frame_dets:
-        cv2.rectangle(frame, (det.box.x1, det.box.y1), (det.box.x2, det.box.y2), (0, 255, 0), 2)
-        cv2.putText(
-            frame,
-            str(det.label),
-            (det.box.x1, det.box.y1),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1,
-            (0, 0, 0),
-            2,
-            cv2.LINE_AA,
-        )
+        x1, y1, x2, y2 = det.box.x1, det.box.y1, det.box.x2, det.box.y2
+
+        # Draw bounding box
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+        # Text settings
+        text = str(det.label)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 1.0
+        text_thickness = 2
+
+        # Anchor point for text (avoid y going negative / clipping)
+        org = (x1, max(y1, 20))
+
+        if add_border:
+            # 1) Border / outline (black, thicker)
+            cv2.putText(
+                frame,
+                text,
+                org,
+                font,
+                font_scale,
+                (0, 0, 0),                 # black
+                text_thickness + 3,         # thicker for outline
+                cv2.LINE_AA,
+            )
+
+            # 2) Foreground text (white)
+            cv2.putText(
+                frame,
+                text,
+                org,
+                font,
+                font_scale,
+                (255, 255, 255),           # white
+                text_thickness,
+                cv2.LINE_AA,
+            )
+        else:
+            # No border: draw once
+            cv2.putText(
+                frame,
+                text,
+                org,
+                font,
+                font_scale,
+                (255, 255, 255),
+                text_thickness,
+                cv2.LINE_AA,
+            )
+
     return frame
 
 
