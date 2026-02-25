@@ -1,3 +1,12 @@
+-- commit 750eeab
+-- http server is set to true so its on
+-- no watcher the entire time
+-- facial detection is on
+-- started performance after initialization to not include the first spike
+-- object detection is on
+-- person and object are in frame most of the time, at the end they move off of frame
+
+
 ==== PERF CAPTURE ====
 title:      perf
 start:      2026-02-25T17:00:00-05:00
