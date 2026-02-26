@@ -7,6 +7,8 @@ from ..framebuffer import FrameBuffer
 from ..mqttbus import MqttBus
 from ..utilities import Pacer, PerfCounters, bbox_iou
 from .association import select_person_bbox_for_face, xyxy_to_xywh
+from .follow_control import FollowControl
+from .motion_publisher import MotionPublisher
 from .opencv_tracker import OpenCvBboxTracker
 
 
@@ -30,6 +32,13 @@ class TrackSupervisor:
         search_timeout_s: float,
         track_update_hz: float,
         track_status_debug: bool,
+        track_control_hz: float,
+        track_v_max: float,
+        track_w_max: float,
+        track_center_deadband: float,
+        track_bbox_h_target: float,
+        track_ema_alpha: float,
+        motion_topic: str,
         counters: Optional[PerfCounters] = None,
     ) -> None:
         self._store = store
@@ -56,6 +65,20 @@ class TrackSupervisor:
         self._last_frame_seq = 0
         self._search_deadline = 0.0
         self._track_pacer: Optional[Pacer] = None
+        self._motion = MotionPublisher(bus, topic=motion_topic, src="vision_track")
+        self._follow = FollowControl(
+            v_max=track_v_max,
+            w_max=track_w_max,
+            center_deadband=track_center_deadband,
+            bbox_h_target=track_bbox_h_target,
+            ema_alpha=track_ema_alpha,
+        )
+        if float(track_control_hz) > 0.0:
+            self._control_period_s = 1.0 / max(0.1, float(track_control_hz))
+        else:
+            self._control_period_s = 0.0
+        self._last_control_mono = 0.0
+        self._search_omega = max(0.0, float(track_w_max)) * 0.25
 
     def start_tracking(self, target_name: str, timeout_s: float) -> None:
         target = (target_name or "").strip().lower()
@@ -69,6 +92,8 @@ class TrackSupervisor:
             self._track_bbox_xywh = None
             self._search_deadline = 0.0
             self._track_pacer = None
+            self._last_control_mono = 0.0
+            self._follow.reset()
         self._set_state("ACQUIRE", reason="start")
         self._wakeup.set()
 
@@ -83,9 +108,12 @@ class TrackSupervisor:
             self._track_bbox_xywh = None
             self._search_deadline = 0.0
             self._track_pacer = None
+            self._last_control_mono = 0.0
+            self._follow.reset()
             should_stop = True
         if should_stop:
             self._set_state("IDLE", reason="stop")
+            self._motion.stop()
         self._wakeup.set()
 
     def run(self) -> None:
@@ -121,6 +149,7 @@ class TrackSupervisor:
                 continue
 
             if state == "SEARCH":
+                self._maybe_publish_search_control()
                 if self._try_acquire():
                     self._set_state("TRACK", reason="reacquired")
                     continue
@@ -198,6 +227,9 @@ class TrackSupervisor:
             self._counters.add("track_update_s", monotonic() - t0)
         if not ok or bbox_xywh is None:
             return False
+        if not self._bbox_valid(bbox_xywh):
+            self._motion.stop()
+            return False
 
         with self._lock:
             still_tracking = self._state == "TRACK" and bool(self._target) and (self._tracker is tracker)
@@ -205,6 +237,7 @@ class TrackSupervisor:
             return True
 
         self._track_bbox_xywh = bbox_xywh
+        self._maybe_publish_track_control(bbox_xywh, frame.latest_frame)
         now = monotonic()
         if (now - self._last_status_mono) >= (1.0 / self._track_status_hz):
             self._publish_status(
@@ -283,6 +316,35 @@ class TrackSupervisor:
         x, y, w, h = b
         return (x, y, x + w, y + h)
 
+    def _bbox_valid(self, b: BBoxXYWH) -> bool:
+        _x, _y, w, h = b
+        return (w > 0.0) and (h > 0.0)
+
+    def _maybe_publish_track_control(self, bbox_xywh: BBoxXYWH, frame) -> None:
+        if self._control_period_s <= 0.0:
+            return
+        now = monotonic()
+        if (now - self._last_control_mono) < self._control_period_s:
+            return
+        h, w = frame.shape[:2]
+        result = self._follow.update(bbox_xywh, int(w))
+        if result is None:
+            self._motion.stop()
+            self._last_control_mono = now
+            return
+        v, omega = result
+        self._motion.publish(v=v, omega=omega)
+        self._last_control_mono = now
+
+    def _maybe_publish_search_control(self) -> None:
+        if self._control_period_s <= 0.0:
+            return
+        now = monotonic()
+        if (now - self._last_control_mono) < self._control_period_s:
+            return
+        self._motion.publish(v=0.0, omega=self._search_omega)
+        self._last_control_mono = now
+
     def _set_state(self, new_state: str, *, reason: Optional[str] = None) -> None:
         with self._lock:
             if new_state == self._state:
@@ -290,6 +352,13 @@ class TrackSupervisor:
             self._state = new_state
             if new_state == "SEARCH":
                 self._search_deadline = monotonic() + self._search_timeout_s
+            if new_state == "TRACK":
+                self._follow.reset()
+                self._last_control_mono = 0.0
+            if new_state in ("IDLE", "ABORT", "LOST"):
+                self._follow.reset()
+                self._last_control_mono = 0.0
+                self._motion.stop()
         self._publish_status(state=new_state, reason=reason)
 
     def _publish_status(

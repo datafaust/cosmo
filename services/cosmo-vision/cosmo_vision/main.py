@@ -238,16 +238,30 @@ def main():
     track_update_hz = env_float("TRACK_UPDATE_HZ", 15.0)
     track_status_debug = env_bool("TRACK_STATUS_DEBUG", False)
     track_search_timeout_s = env_float("TRACK_SEARCH_TIMEOUT_S", 10.0)
+    track_control_hz = env_float("TRACK_CONTROL_HZ", 12.0)
+    track_v_max = env_float("TRACK_V_MAX", 0.12)
+    track_w_max = env_float("TRACK_W_MAX", 0.6)
+    track_center_deadband = env_float("TRACK_CENTER_DEADBAND", 0.08)
+    track_bbox_h_target = env_float("TRACK_BBOX_H_TARGET", 160.0)
+    track_ema_alpha = env_float("TRACK_EMA_ALPHA", 0.4)
+    motion_topic = env_str("MQTT_TOPIC_MOTION_CMD", "cosmo/motion/cmd_vel")
     perf_counters_enable = env_bool("VISION_PERF_COUNTERS", True)
     counters = PerfCounters() if perf_counters_enable else None
     log.info(
-        "track config kind=%s update_hz=%.2f status_hz=%.2f status_debug=%s reinit_s=%.2f search_timeout_s=%.2f",
+        "track config kind=%s update_hz=%.2f status_hz=%.2f status_debug=%s reinit_s=%.2f search_timeout_s=%.2f "
+        "control_hz=%.2f v_max=%.2f w_max=%.2f center_deadband=%.3f bbox_h_target=%.1f ema_alpha=%.2f",
         tracker_kind,
         track_update_hz,
         track_status_hz,
         track_status_debug,
         tracker_reinit_s,
         track_search_timeout_s,
+        track_control_hz,
+        track_v_max,
+        track_w_max,
+        track_center_deadband,
+        track_bbox_h_target,
+        track_ema_alpha,
     )
     hud_poller = None
     mode_state = ModeState(
@@ -272,6 +286,13 @@ def main():
         search_timeout_s=track_search_timeout_s,
         track_update_hz=track_update_hz,
         track_status_debug=track_status_debug,
+        track_control_hz=track_control_hz,
+        track_v_max=track_v_max,
+        track_w_max=track_w_max,
+        track_center_deadband=track_center_deadband,
+        track_bbox_h_target=track_bbox_h_target,
+        track_ema_alpha=track_ema_alpha,
+        motion_topic=motion_topic,
         counters=counters,
     )
 
