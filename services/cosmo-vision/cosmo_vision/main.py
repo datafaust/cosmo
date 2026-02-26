@@ -234,6 +234,15 @@ def main():
     track_update_hz = env_float("TRACK_UPDATE_HZ", 15.0)
     track_status_debug = env_bool("TRACK_STATUS_DEBUG", False)
     track_search_timeout_s = env_float("TRACK_SEARCH_TIMEOUT_S", 10.0)
+    log.info(
+        "track config kind=%s update_hz=%.2f status_hz=%.2f status_debug=%s reinit_s=%.2f search_timeout_s=%.2f",
+        tracker_kind,
+        track_update_hz,
+        track_status_hz,
+        track_status_debug,
+        tracker_reinit_s,
+        track_search_timeout_s,
+    )
     hud_poller = None
     mode_state = ModeState(
         VisionMode(
