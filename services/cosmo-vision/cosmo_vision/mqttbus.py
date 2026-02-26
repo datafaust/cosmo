@@ -27,6 +27,7 @@ class MqttPublisher:
             "face_lost": env_str("MQTT_TOPIC_FACE_LOST", "cosmo/vision/face_lost"),
             "obj_dets": env_str("MQTT_TOPIC_OBJECT_DETECTIONS", "cosmo/vision/object_detections"),
             "vision_mode": env_str("MQTT_TOPIC_VISION_MODE", "cosmo/vision/mode"),
+            "vision_track_status": env_str("MQTT_TOPIC_VISION_TRACK_STATUS", "cosmo/vision/track_status"),
         }
         publish_interval = env_float("PUBLISH_INTERVAL_SECONDS", 0.0)
 
