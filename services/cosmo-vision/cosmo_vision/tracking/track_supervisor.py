@@ -5,7 +5,7 @@ from typing import Optional, Tuple, List
 
 from ..framebuffer import FrameBuffer
 from ..mqttbus import MqttBus
-from ..utilities import bbox_iou
+from ..utilities import Pacer, bbox_iou
 from .association import select_person_bbox_for_face, xyxy_to_xywh
 from .opencv_tracker import OpenCvBboxTracker
 
@@ -28,6 +28,8 @@ class TrackSupervisor:
         tracker_reinit_s: float,
         track_status_hz: float,
         search_timeout_s: float,
+        track_update_hz: float,
+        track_status_debug: bool,
     ) -> None:
         self._store = store
         self._bus = bus
@@ -43,12 +45,15 @@ class TrackSupervisor:
         self._tracker_reinit_s = float(tracker_reinit_s)
         self._track_status_hz = max(0.1, float(track_status_hz))
         self._search_timeout_s = max(0.1, float(search_timeout_s))
+        self._track_update_hz = float(track_update_hz)
+        self._track_status_debug = bool(track_status_debug)
         self._tracker: Optional[OpenCvBboxTracker] = None
         self._track_bbox_xywh: Optional[BBoxXYWH] = None
         self._last_status_mono = 0.0
         self._last_reinit_mono = 0.0
         self._last_frame_seq = 0
         self._search_deadline = 0.0
+        self._track_pacer: Optional[Pacer] = None
 
     def start_tracking(self, target_name: str, timeout_s: float) -> None:
         target = (target_name or "").strip().lower()
@@ -61,6 +66,7 @@ class TrackSupervisor:
             self._tracker = None
             self._track_bbox_xywh = None
             self._search_deadline = 0.0
+            self._track_pacer = None
         self._set_state("ACQUIRE", reason="start")
         self._wakeup.set()
 
@@ -74,6 +80,7 @@ class TrackSupervisor:
             self._tracker = None
             self._track_bbox_xywh = None
             self._search_deadline = 0.0
+            self._track_pacer = None
             should_stop = True
         if should_stop:
             self._set_state("IDLE", reason="stop")
@@ -157,9 +164,15 @@ class TrackSupervisor:
             self._last_status_mono = 0.0
             self._last_reinit_mono = monotonic()
             self._last_frame_seq = 0
+            self._track_pacer = None
+            if self._track_update_hz > 0:
+                self._track_pacer = Pacer(period_s=1.0 / self._track_update_hz)
         return True
 
     def _run_tracker_step(self) -> bool:
+        if self._track_pacer is not None:
+            if not self._track_pacer.wait(self._stop):
+                return True
         frame, seq = self._store.wait_latest_frame(self._last_frame_seq, timeout=0.2)
         if frame is None or frame.latest_frame is None:
             return True
@@ -296,5 +309,6 @@ class TrackSupervisor:
         if quality is not None:
             payload["quality"] = float(quality)
         self._bus.publish("vision_track_status", payload)
-        print(f"[track] state={state} target={target} reason={reason} bbox_xywh={payload.get('bbox_xywh')}")
+        if self._track_status_debug:
+            print(f"[track] state={state} target={target} reason={reason} bbox_xywh={payload.get('bbox_xywh')}")
         log.info("track state=%s target=%s reason=%s", state, target, reason)
