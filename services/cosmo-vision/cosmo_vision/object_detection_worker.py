@@ -3,6 +3,7 @@ from pathlib import Path
 import mediapipe as mp
 import logging
 from threading import Event
+import threading
 from .framebuffer import FrameBuffer, CosmoDetection, ObjBBOX
 from time import perf_counter, monotonic, sleep
 import platform
@@ -99,6 +100,7 @@ def detection_consumer(
     enabled_fn: Optional[Callable[[], bool]] = None,
     counters: Optional[PerfCounters] = None,
 ):
+    log.info("object consumer thread start name=%s tid=%s", threading.current_thread().name, threading.get_native_id())
     pacer = Pacer(det_period)
 
     last_seq = -1  # <-- persist across iterations

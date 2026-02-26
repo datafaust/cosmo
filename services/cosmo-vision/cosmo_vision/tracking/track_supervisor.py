@@ -89,6 +89,7 @@ class TrackSupervisor:
         self._wakeup.set()
 
     def run(self) -> None:
+        log.info("track supervisor thread start name=%s tid=%s", threading.current_thread().name, threading.get_native_id())
         log.info("track supervisor started")
         while not self._stop.is_set():
             state = self._snapshot_state()

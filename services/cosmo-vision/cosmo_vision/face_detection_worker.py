@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import requests
+import threading
 from dataclasses import dataclass
 from threading import Event
 from time import monotonic, time
@@ -203,6 +205,8 @@ def face_detection_consumer(
     enabled_fn: Optional[Callable[[], bool]] = None,
     counters: Optional[PerfCounters] = None,
 ):
+    log = logging.getLogger("face-detector")
+    log.info("face consumer thread start name=%s tid=%s", threading.current_thread().name, threading.get_native_id())
     tracks: Dict[int, Track] = {}
     next_track_id = 1
 
