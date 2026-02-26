@@ -207,6 +207,7 @@ def publish_vision_mode(
     request_id: Optional[str] = None,
     session_id: Optional[str] = None,
     corr_id: Optional[str] = None,
+    target: Optional[str] = None,
 ) -> None:
     payload: Dict[str, Any] = {
         "ts": int(ts),
@@ -219,6 +220,8 @@ def publish_vision_mode(
         payload["session_id"] = session_id
     if corr_id:
         payload["corr_id"] = corr_id
+    if target:
+        payload["target"] = target
 
     publish_json(client, topic, payload, retain=False)
 
@@ -459,6 +462,37 @@ def _try_parse_enroll_intent(text: str) -> Optional[Dict[str, Any]]:
 
 
 # ----------------------------
+# track mode parsing (VAD-friendly)
+# ----------------------------
+_RE_TRACK_ON = re.compile(
+    r"^\s*start\s+track(?:ing)?(?:\s+mode)?(?:\s+(?P<target>.+?))?\s*$",
+    re.I
+)
+_RE_TRACK_OFF = re.compile(
+    r"^\s*stop\s+track(?:ing)?(?:\s+mode)?\s*$",
+    re.I
+)
+
+def _try_parse_track_mode_intent(text: str) -> Optional[Dict[str, Any]]:
+    t = (text or "").strip()
+    m_on = _RE_TRACK_ON.match(t)
+    if m_on:
+        raw = m_on.group("target")
+        target = raw.strip().lower() if raw else None
+        if not target:
+            return {"type": "track_mode", "enabled": True, "error": "missing_target"}
+        payload: Dict[str, Any] = {"type": "track_mode", "enabled": True}
+        if target:  # only include if non-empty
+            payload["target"] = target
+        return payload
+
+    if _RE_TRACK_OFF.match(t):
+        return {"type": "track_mode", "enabled": False}
+
+    return None
+
+
+# ----------------------------
 # Search mode parsing (VAD-friendly)
 # ----------------------------
 _RE_SEARCH_ON  = re.compile(r"^\s*start\s+search(?:\s+mode)?\s*$", re.I)
@@ -605,6 +639,62 @@ def handle_transcript_message(
         # Unknown enroll intent type: fail closed (still handled)
         publish_say(client, cfg["TOPIC_SPEECH_SAY"], "Sorry. I did not understand that enrollment request.")
         return
+
+    #---------
+    #) TRY TRACK MODE TOGGLE (do NOT ack false yet)
+    # --------
+    track_intent = _try_parse_track_mode_intent(text)
+    if track_intent:
+        if track_intent.get("error") == "missing_target":
+            ack_handled(True, "vision_track_mode_missing_target")
+            publish_say(client, cfg["TOPIC_SPEECH_SAY"], "Who should I track?")
+            return
+
+        target = track_intent.get("target")
+        enabled = bool(track_intent.get("enabled", False))
+        ack_handled(True, "vision_track_mode_on" if enabled else "vision_track_mode_off")
+
+        # publish control message for vision service(s)
+        publish_vision_mode(
+            client,
+            cfg["TOPIC_VISION_MODE"],
+            mode="track",
+            enabled=enabled,
+            ts=ts,
+            request_id=request_id or None,
+            session_id=session_id or None,
+            corr_id=corr_id,
+            target=target if enabled else None,
+        )
+
+        publish_say(
+            client,
+            cfg["TOPIC_SPEECH_SAY"],
+            "Okay. Track mode started." if enabled else "Okay. Track mode stopped.",) 
+        
+        try:
+            meta = {
+                "mode": "track",
+                "enabled": enabled,
+                "request_id": request_id,
+                "session_id": session_id,
+                "corr_id": corr_id,
+            }
+            if target:
+                meta["target"] = target
+            log_task(
+                db,
+                "vision_mode",
+                ts=ts,
+                person_id="",
+                meta_json=json.dumps(meta),
+            )
+        except Exception:
+            pass
+
+        return
+    
+
 
     # ------------------------------------------------------------
     # 2) Try SEARCH MODE toggle next (do NOT ack false yet)
