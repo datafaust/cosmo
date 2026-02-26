@@ -17,6 +17,11 @@ def xywh_to_xyxy(b: Sequence[float]) -> BBox:
     return (float(x), float(y), float(x + w), float(y + h))
 
 
+def xyxy_to_xywh(b: Sequence[float]) -> Tuple[float, float, float, float]:
+    x1, y1, x2, y2 = b
+    return (float(x1), float(y1), float(x2 - x1), float(y2 - y1))
+
+
 def contains_point(b: BBox, x: float, y: float) -> bool:
     x1, y1, x2, y2 = b
     return (x1 <= x <= x2) and (y1 <= y <= y2)

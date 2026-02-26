@@ -228,6 +228,10 @@ def main():
     hud_hz = env_float("HUD_HZ", 5.0)
     hud_max_lines = env_int("HUD_MAX_LINES", 12)
     track_acquire_timeout_s = env_float("VISION_TRACK_ACQUIRE_TIMEOUT_S", 10.0)
+    tracker_kind = env_str("TRACKER_KIND", "KCF")
+    tracker_reinit_s = env_float("TRACKER_REINIT_S", 2.0)
+    track_status_hz = env_float("TRACK_STATUS_HZ", 5.0)
+    track_search_timeout_s = env_float("TRACK_SEARCH_TIMEOUT_S", 10.0)
     hud_poller = None
     mode_state = ModeState(
         VisionMode(
@@ -245,6 +249,10 @@ def main():
         stop=stop,
         face_enable=face_enable,
         obj_enable=obj_enable,
+        tracker_kind=tracker_kind,
+        tracker_reinit_s=tracker_reinit_s,
+        track_status_hz=track_status_hz,
+        search_timeout_s=track_search_timeout_s,
     )
 
     def handle_mode_message(p: Dict[str, Any]):
