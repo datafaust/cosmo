@@ -249,14 +249,18 @@ def main():
 
     def handle_mode_message(p: Dict[str, Any]):
         m = mode_state.update_from_payload(p)
-        obj_on = bool(p.get("object_detection", m.enabled and (m.mode.lower() == "search")))
+        mode = m.mode.lower()
+        track_on = m.enabled and (mode == "track")
+        obj_on = bool(p.get("object_detection", m.enabled and (mode == "search")))
         if "face_detection" in p:
             face_on = bool(p.get("face_detection"))
         else:
             face_on = face_enable.is_set()
+        if track_on:
+            obj_on = True
+            face_on = True
         (obj_enable.set() if obj_on else obj_enable.clear())
         (face_enable.set() if face_on else face_enable.clear())
-        mode = m.mode.lower()
         if mode == "track":
             if m.enabled:
                 target = (p.get("target") or "").strip()
