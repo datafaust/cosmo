@@ -61,10 +61,11 @@ class TrackSupervisor:
             self._tracker = None
             self._track_bbox_xywh = None
             self._search_deadline = 0.0
-            self._set_state("ACQUIRE", reason="start")
+        self._set_state("ACQUIRE", reason="start")
         self._wakeup.set()
 
     def stop_tracking(self) -> None:
+        should_stop = False
         with self._lock:
             if self._state == "IDLE":
                 return
@@ -73,6 +74,8 @@ class TrackSupervisor:
             self._tracker = None
             self._track_bbox_xywh = None
             self._search_deadline = 0.0
+            should_stop = True
+        if should_stop:
             self._set_state("IDLE", reason="stop")
         self._wakeup.set()
 
