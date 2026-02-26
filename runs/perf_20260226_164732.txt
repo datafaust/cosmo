@@ -1,3 +1,15 @@
+-- commit bf5473e
+--Gated preview overlay to active watchers and 
+--throttled overlay encode with reuse of the last overlay JPEG.
+-- face detection is on
+-- http server is on no watchers
+-- new track supervisor thread is idle for the first 5-10 seconds
+-- then a payload is sent to start tracking
+-- object deteciton is idle until tracker goes on
+-- tracking locks on target and stays on target for duration of test
+-- tracking updates are now rate limited at 15hz
+-- now using mosse for tracking
+
 ==== PERF CAPTURE ====
 title:      perf
 start:      2026-02-26T16:47:32-05:00
