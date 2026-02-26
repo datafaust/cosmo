@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 import argparse
 from .mqttbus import MqttBus
 from .modestate import ModeState, VisionMode
+from .tracking import TrackSupervisor
 import threading
 
 
@@ -226,6 +227,7 @@ def main():
     hud_url = env_str("HUD_URL", "http://127.0.0.1:8090/hud/lines")
     hud_hz = env_float("HUD_HZ", 5.0)
     hud_max_lines = env_int("HUD_MAX_LINES", 12)
+    track_acquire_timeout_s = env_float("VISION_TRACK_ACQUIRE_TIMEOUT_S", 10.0)
     hud_poller = None
     mode_state = ModeState(
         VisionMode(
@@ -237,6 +239,13 @@ def main():
     obj_enable = threading.Event()
     (face_enable.set() if default_face_on else face_enable.clear())
     (obj_enable.set() if default_object_on else obj_enable.clear())
+    track_supervisor = TrackSupervisor(
+        store=store,
+        bus=bus,
+        stop=stop,
+        face_enable=face_enable,
+        obj_enable=obj_enable,
+    )
 
     def handle_mode_message(p: Dict[str, Any]):
         m = mode_state.update_from_payload(p)
@@ -247,6 +256,18 @@ def main():
             face_on = face_enable.is_set()
         (obj_enable.set() if obj_on else obj_enable.clear())
         (face_enable.set() if face_on else face_enable.clear())
+        mode = m.mode.lower()
+        if mode == "track":
+            if m.enabled:
+                target = (p.get("target") or "").strip()
+                if target:
+                    track_supervisor.start_tracking(target, timeout_s=track_acquire_timeout_s)
+                else:
+                    log.warning("track mode enabled without target")
+            else:
+                track_supervisor.stop_tracking()
+        else:
+            track_supervisor.stop_tracking()
         log.info("mode=%s enabled=%s face=%s object=%s", m.mode, m.enabled, face_on, obj_on)
 
     bus.subscribe("vision_mode", handle_mode_message)
@@ -299,12 +320,17 @@ def main():
             },
             daemon=True,
         )
+        t_track_supervisor = Thread(
+            target=track_supervisor.run,
+            daemon=True,
+        )
 
         tprod.start()
         #tcons_dummy.start()
         
         tcons_odap.start()
         tcons_face.start()
+        t_track_supervisor.start()
 
         try:
             while tprod.is_alive():
