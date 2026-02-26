@@ -1,3 +1,12 @@
+--Gated preview overlay to active watchers and 
+--throttled overlay encode with reuse of the last overlay JPEG.
+-- face detection is on
+-- http server is on
+-- object deteciton is on
+-- no watchers
+-- new track supervisor thread is running but idle
+-- commit 3b38645
+
 ==== PERF CAPTURE ====
 title:      perf
 start:      2026-02-26T12:41:06-05:00
