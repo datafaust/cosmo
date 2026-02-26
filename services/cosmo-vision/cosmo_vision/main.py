@@ -232,7 +232,7 @@ def main():
     hud_hz = env_float("HUD_HZ", 5.0)
     hud_max_lines = env_int("HUD_MAX_LINES", 12)
     track_acquire_timeout_s = env_float("VISION_TRACK_ACQUIRE_TIMEOUT_S", 10.0)
-    tracker_kind = env_str("TRACKER_KIND", "KCF")
+    tracker_kind = env_str("TRACKER_KIND", "MOSSE")
     tracker_reinit_s = env_float("TRACKER_REINIT_S", 0.0)
     track_status_hz = env_float("TRACK_STATUS_HZ", 5.0)
     track_update_hz = env_float("TRACK_UPDATE_HZ", 15.0)
