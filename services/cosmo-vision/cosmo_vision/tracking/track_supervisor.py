@@ -279,4 +279,5 @@ class TrackSupervisor:
         if quality is not None:
             payload["quality"] = float(quality)
         self._bus.publish("vision_track_status", payload)
+        print(f"[track] state={state} target={self._target} reason={reason} bbox_xywh={payload.get('bbox_xywh')}")
         log.info("track state=%s target=%s reason=%s", state, self._target, reason)
