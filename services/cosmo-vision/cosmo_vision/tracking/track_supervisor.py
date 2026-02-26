@@ -165,13 +165,21 @@ class TrackSupervisor:
             return True
         self._last_frame_seq = seq
 
-        tracker = self._tracker
-        if tracker is None:
-            return False
+        with self._lock:
+            state = self._state
+            target = self._target
+            tracker = self._tracker
+        if state != "TRACK" or not target or tracker is None:
+            return True
 
         ok, bbox_xywh, quality = tracker.update(frame.latest_frame)
         if not ok or bbox_xywh is None:
             return False
+
+        with self._lock:
+            still_tracking = self._state == "TRACK" and bool(self._target) and (self._tracker is tracker)
+        if not still_tracking:
+            return True
 
         self._track_bbox_xywh = bbox_xywh
         now = monotonic()
@@ -269,9 +277,15 @@ class TrackSupervisor:
         bbox_xywh: Optional[BBoxXYWH] = None,
         quality: Optional[float] = None,
     ) -> None:
+        with self._lock:
+            current_state = self._state
+            target = self._target
+        if state == "TRACK" and (current_state != "TRACK" or not target):
+            return
+
         payload = {
             "state": state,
-            "target": self._target,
+            "target": target,
             "ts": int(time()),
         }
         if reason:
@@ -282,5 +296,5 @@ class TrackSupervisor:
         if quality is not None:
             payload["quality"] = float(quality)
         self._bus.publish("vision_track_status", payload)
-        print(f"[track] state={state} target={self._target} reason={reason} bbox_xywh={payload.get('bbox_xywh')}")
-        log.info("track state=%s target=%s reason=%s", state, self._target, reason)
+        print(f"[track] state={state} target={target} reason={reason} bbox_xywh={payload.get('bbox_xywh')}")
+        log.info("track state=%s target=%s reason=%s", state, target, reason)
