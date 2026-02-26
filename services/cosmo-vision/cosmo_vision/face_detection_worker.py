@@ -9,7 +9,7 @@ from time import monotonic, time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .framebuffer import CosmoDetection, FrameBuffer, ObjBBOX
-from .utilities import Pacer, encode_jpeg
+from .utilities import Pacer, bbox_iou, encode_jpeg
 
 
 # ---------------- Track state ----------------
@@ -74,24 +74,6 @@ def _clamp(v: int, lo: int, hi: int) -> int:
     return lo if v < lo else hi if v > hi else v
 
 
-def _iou(a: BBox, b: BBox) -> float:
-    ax0, ay0, ax1, ay1 = a
-    bx0, by0, bx1, by1 = b
-    ix0 = max(ax0, bx0)
-    iy0 = max(ay0, by0)
-    ix1 = min(ax1, bx1)
-    iy1 = min(ay1, by1)
-    iw = ix1 - ix0
-    ih = iy1 - iy0
-    if iw <= 0 or ih <= 0:
-        return 0.0
-    inter = iw * ih
-    area_a = (ax1 - ax0) * (ay1 - ay0)
-    area_b = (bx1 - bx0) * (by1 - by0)
-    union = area_a + area_b - inter
-    return (inter / union) if union > 0 else 0.0
-
-
 def collect_face_identity(detections, *, w: int, h: int, min_box_px: int = 2) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     if not detections:
@@ -141,7 +123,7 @@ def match_detections_to_tracks(
         for tid, tr in tracks.items():
             if tid in assigned:
                 continue
-            s = _iou(bb, tr.bbox)
+            s = bbox_iou(bb, tr.bbox)
             if s > best_score:
                 best_score = s
                 best_tid = tid

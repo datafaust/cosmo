@@ -1,6 +1,6 @@
 from time import monotonic, sleep
 import cv2
-from typing import Optional
+from typing import Optional, Tuple
 import numpy as np
 import os
 
@@ -74,6 +74,30 @@ def env_bool(key: str, default: bool = False) -> bool:
     if v == "":
         return default
     return v.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+BBox = Tuple[float, float, float, float]
+
+
+def bbox_area(b: BBox) -> float:
+    x1, y1, x2, y2 = b
+    return max(0.0, x2 - x1) * max(0.0, y2 - y1)
+
+
+def bbox_iou(a: BBox, b: BBox) -> float:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+    ix2 = min(ax2, bx2)
+    iy2 = min(ay2, by2)
+    iw = ix2 - ix1
+    ih = iy2 - iy1
+    if iw <= 0 or ih <= 0:
+        return 0.0
+    inter = iw * ih
+    union = bbox_area(a) + bbox_area(b) - inter
+    return (inter / union) if union > 0 else 0.0
 
 
 
