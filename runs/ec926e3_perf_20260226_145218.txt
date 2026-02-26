@@ -1,3 +1,13 @@
+-- commit ec926e3
+--Gated preview overlay to active watchers and 
+--throttled overlay encode with reuse of the last overlay JPEG.
+-- face detection is on
+-- http server is on no watchers
+-- new track supervisor thread is idle for the first 10 seconds
+-- then a payload is sent to start tracking
+-- object deteciton is idle until tracker goes on
+-- tracking locks on target and stays on target for duration of test
+
 ==== PERF CAPTURE ====
 title:      perf
 start:      2026-02-26T14:52:18-05:00
