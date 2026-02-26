@@ -10,8 +10,8 @@ from .serve_http import start_preview_server
 from .hud import HudPoller
 from .perf import Perf
 from .object_detection_worker import calculate_frame_ts, run_detection_consumer
-from typing import Dict, Any
-from .utilities import draw_labels, encode_jpeg, env_bool, env_float, env_int, env_str
+from typing import Dict, Any, Optional
+from .utilities import PerfCounters, draw_labels, encode_jpeg, env_bool, env_float, env_int, env_str
 from .face_detection_worker import FaceClient, run_face_detection_consumer
 from dotenv import load_dotenv
 import argparse
@@ -98,6 +98,7 @@ def frame_producer(
     vision_preview_quality: int = 75,
     vision_obj_stale_s: float = 1.5,
     vision_overlay_hz: float = 6.0,
+    counters: Optional[PerfCounters] = None,
 ):
     frame_id = 0
     perf = Perf()
@@ -113,6 +114,8 @@ def frame_producer(
             frame_id += 1
 
             frame = read_frame()
+            if counters is not None:
+                counters.inc("frames_captured")
             # Some camera stacks can yield RGB even when BGR was requested.
             # Enabled by default for color correctness, but still configurable.
             #if platf == "Linux" and camera_rgb_to_bgr:
@@ -234,6 +237,8 @@ def main():
     track_update_hz = env_float("TRACK_UPDATE_HZ", 15.0)
     track_status_debug = env_bool("TRACK_STATUS_DEBUG", False)
     track_search_timeout_s = env_float("TRACK_SEARCH_TIMEOUT_S", 10.0)
+    perf_counters_enable = env_bool("VISION_PERF_COUNTERS", True)
+    counters = PerfCounters() if perf_counters_enable else None
     log.info(
         "track config kind=%s update_hz=%.2f status_hz=%.2f status_debug=%s reinit_s=%.2f search_timeout_s=%.2f",
         tracker_kind,
@@ -266,7 +271,38 @@ def main():
         search_timeout_s=track_search_timeout_s,
         track_update_hz=track_update_hz,
         track_status_debug=track_status_debug,
+        counters=counters,
     )
+
+    def perf_counter_logger():
+        if counters is None:
+            return
+        last = monotonic()
+        while not stop.is_set():
+            if stop.wait(1.0):
+                break
+            now = monotonic()
+            dt = max(0.001, now - last)
+            last = now
+            snap = counters.snapshot_and_reset()
+            frames = int(snap.get("frames_captured", 0))
+            tracker_updates = int(snap.get("tracker_updates", 0))
+            track_publishes = int(snap.get("track_publishes", 0))
+            od_calls = int(snap.get("od_calls", 0))
+            face_calls = int(snap.get("face_calls", 0))
+            track_update_s = float(snap.get("track_update_s", 0.0))
+            avg_track_ms = (track_update_s / tracker_updates) * 1000.0 if tracker_updates else 0.0
+            log.info(
+                "perf counters dt=%.2fs frames=%d tracker_updates=%d track_update_ms=%.2f "
+                "od_calls=%d face_calls=%d track_publishes=%d",
+                dt,
+                frames,
+                tracker_updates,
+                avg_track_ms,
+                od_calls,
+                face_calls,
+                track_publishes,
+            )
 
     def handle_mode_message(p: Dict[str, Any]):
         m = mode_state.update_from_payload(p)
@@ -297,6 +333,12 @@ def main():
 
     bus.subscribe("vision_mode", handle_mode_message)
 
+    perf_logger_thread = None
+    if counters is not None:
+        perf_logger_thread = Thread(
+            target=perf_counter_logger,
+            daemon=True,
+        )
 
     if vision_http_server:
         if hud_enable:
@@ -318,6 +360,7 @@ def main():
                 vision_preview_quality,
                 vision_obj_stale_s,
                 vision_overlay_hz,
+                counters,
             ),
             daemon=False
         )
@@ -332,6 +375,7 @@ def main():
             args=(store, stop, platf),
             kwargs={
                 "enabled_fn": obj_enable.is_set,
+                "counters": counters,
             },
             daemon=True,
         )
@@ -342,6 +386,7 @@ def main():
             kwargs={
                 "identify_period_s": identify_period_s,
                 "enabled_fn": face_enable.is_set,
+                "counters": counters,
             },
             daemon=True,
         )
@@ -353,6 +398,8 @@ def main():
         tprod.start()
         #tcons_dummy.start()
         
+        if perf_logger_thread is not None:
+            perf_logger_thread.start()
         tcons_odap.start()
         tcons_face.start()
         t_track_supervisor.start()

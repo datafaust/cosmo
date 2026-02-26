@@ -5,7 +5,7 @@ from typing import Optional, Tuple, List
 
 from ..framebuffer import FrameBuffer
 from ..mqttbus import MqttBus
-from ..utilities import Pacer, bbox_iou
+from ..utilities import Pacer, PerfCounters, bbox_iou
 from .association import select_person_bbox_for_face, xyxy_to_xywh
 from .opencv_tracker import OpenCvBboxTracker
 
@@ -30,6 +30,7 @@ class TrackSupervisor:
         search_timeout_s: float,
         track_update_hz: float,
         track_status_debug: bool,
+        counters: Optional[PerfCounters] = None,
     ) -> None:
         self._store = store
         self._bus = bus
@@ -47,6 +48,7 @@ class TrackSupervisor:
         self._search_timeout_s = max(0.1, float(search_timeout_s))
         self._track_update_hz = float(track_update_hz)
         self._track_status_debug = bool(track_status_debug)
+        self._counters = counters
         self._tracker: Optional[OpenCvBboxTracker] = None
         self._track_bbox_xywh: Optional[BBoxXYWH] = None
         self._last_status_mono = 0.0
@@ -185,7 +187,11 @@ class TrackSupervisor:
         if state != "TRACK" or not target or tracker is None:
             return True
 
+        t0 = monotonic()
         ok, bbox_xywh, quality = tracker.update(frame.latest_frame)
+        if self._counters is not None:
+            self._counters.inc("tracker_updates")
+            self._counters.add("track_update_s", monotonic() - t0)
         if not ok or bbox_xywh is None:
             return False
 
@@ -309,6 +315,8 @@ class TrackSupervisor:
         if quality is not None:
             payload["quality"] = float(quality)
         self._bus.publish("vision_track_status", payload)
+        if self._counters is not None:
+            self._counters.inc("track_publishes")
         if self._track_status_debug:
             print(f"[track] state={state} target={target} reason={reason} bbox_xywh={payload.get('bbox_xywh')}")
         log.info("track state=%s target=%s reason=%s", state, target, reason)

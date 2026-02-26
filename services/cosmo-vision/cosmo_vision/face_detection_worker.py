@@ -9,7 +9,7 @@ from time import monotonic, time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .framebuffer import CosmoDetection, FrameBuffer, ObjBBOX
-from .utilities import Pacer, bbox_iou, encode_jpeg
+from .utilities import Pacer, PerfCounters, bbox_iou, encode_jpeg
 
 
 # ---------------- Track state ----------------
@@ -201,6 +201,7 @@ def face_detection_consumer(
     *,
     identify_period_s: float = 1.0,
     enabled_fn: Optional[Callable[[], bool]] = None,
+    counters: Optional[PerfCounters] = None,
 ):
     tracks: Dict[int, Track] = {}
     next_track_id = 1
@@ -252,6 +253,8 @@ def face_detection_consumer(
             continue
 
         try:
+            if counters is not None:
+                counters.inc("face_calls")
             dets = face_client.detect_identify(frame_jpg)
         except Exception:
             store.update_face_detections([], ts=now_mono)
@@ -335,6 +338,7 @@ def run_face_detection_consumer(
     *,
     identify_period_s: float = 1.0,
     enabled_fn: Optional[Callable[[], bool]] = None,
+    counters: Optional[PerfCounters] = None,
 ):
     try:
         face_detection_consumer(
@@ -344,6 +348,7 @@ def run_face_detection_consumer(
             publish,
             identify_period_s=identify_period_s,
             enabled_fn=enabled_fn,
+            counters=counters,
         )
     except Exception as e:
         print(f"Face detection consumer error: {e}")

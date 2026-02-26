@@ -1,4 +1,5 @@
 from time import monotonic, sleep
+from threading import Lock
 import cv2
 from typing import Optional, Tuple
 import numpy as np
@@ -75,6 +76,27 @@ def env_bool(key: str, default: bool = False) -> bool:
         return default
     return v.strip().lower() in ("1", "true", "yes", "y", "on")
 
+
+class PerfCounters:
+    __slots__ = ("_lock", "_counts")
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._counts = {}
+
+    def inc(self, key: str, n: int = 1) -> None:
+        with self._lock:
+            self._counts[key] = int(self._counts.get(key, 0)) + int(n)
+
+    def add(self, key: str, value: float) -> None:
+        with self._lock:
+            self._counts[key] = float(self._counts.get(key, 0.0)) + float(value)
+
+    def snapshot_and_reset(self) -> dict:
+        with self._lock:
+            snap = dict(self._counts)
+            self._counts.clear()
+            return snap
 
 BBox = Tuple[float, float, float, float]
 

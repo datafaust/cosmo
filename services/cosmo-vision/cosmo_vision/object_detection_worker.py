@@ -7,7 +7,7 @@ from .framebuffer import FrameBuffer, CosmoDetection, ObjBBOX
 from time import perf_counter, monotonic, sleep
 import platform
 import requests
-from .utilities import Pacer
+from .utilities import Pacer, PerfCounters
 from typing import Callable, Optional
 
 platf = platform.system()
@@ -97,6 +97,7 @@ def detection_consumer(
     platf,
     *,
     enabled_fn: Optional[Callable[[], bool]] = None,
+    counters: Optional[PerfCounters] = None,
 ):
     pacer = Pacer(det_period)
 
@@ -120,6 +121,8 @@ def detection_consumer(
         data = {"threshold": str(threshold), "max_results": str(max_results)}
 
         try:
+            if counters is not None:
+                counters.inc("od_calls")
             r = sess.post(url, files=files, data=data, timeout=timeout_s)
             r.raise_for_status()
             dets_json = r.json()
@@ -188,6 +191,7 @@ def run_detection_consumer(
     platf: str,
     *,
     enabled_fn: Optional[Callable[[], bool]] = None,
+    counters: Optional[PerfCounters] = None,
 ):
     with mp.tasks.vision.ObjectDetector.create_from_options(options) as detector:
         detection_consumer(
@@ -196,4 +200,5 @@ def run_detection_consumer(
             detector,
             platf,
             enabled_fn=enabled_fn,
+            counters=counters,
         )
