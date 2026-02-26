@@ -176,7 +176,10 @@ class TrackSupervisor:
         if self._track_pacer is not None:
             if not self._track_pacer.wait(self._stop):
                 return True
+        t_wait0 = monotonic()
         frame, seq = self._store.wait_latest_frame(self._last_frame_seq, timeout=0.2)
+        if self._counters is not None:
+            self._counters.add("track_wait_s", monotonic() - t_wait0)
         if frame is None or frame.latest_frame is None:
             return True
         self._last_frame_seq = seq

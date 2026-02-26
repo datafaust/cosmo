@@ -292,14 +292,17 @@ def main():
             od_calls = int(snap.get("od_calls", 0))
             face_calls = int(snap.get("face_calls", 0))
             track_update_s = float(snap.get("track_update_s", 0.0))
+            track_wait_s = float(snap.get("track_wait_s", 0.0))
             avg_track_ms = (track_update_s / tracker_updates) * 1000.0 if tracker_updates else 0.0
+            avg_wait_ms = (track_wait_s / tracker_updates) * 1000.0 if tracker_updates else 0.0
             log.info(
-                "perf counters dt=%.2fs frames=%d tracker_updates=%d track_update_ms=%.2f "
+                "perf counters dt=%.2fs frames=%d tracker_updates=%d track_update_ms=%.2f track_wait_ms=%.2f "
                 "od_calls=%d face_calls=%d track_publishes=%d",
                 dt,
                 frames,
                 tracker_updates,
                 avg_track_ms,
+                avg_wait_ms,
                 od_calls,
                 face_calls,
                 track_publishes,
