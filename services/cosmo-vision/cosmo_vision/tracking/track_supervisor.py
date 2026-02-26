@@ -27,6 +27,7 @@ class TrackSupervisor:
         tracker_kind: str,
         tracker_reinit_s: float,
         track_status_hz: float,
+        search_timeout_s: float,
     ) -> None:
         self._store = store
         self._bus = bus
@@ -41,11 +42,13 @@ class TrackSupervisor:
         self._tracker_kind = tracker_kind
         self._tracker_reinit_s = float(tracker_reinit_s)
         self._track_status_hz = max(0.1, float(track_status_hz))
+        self._search_timeout_s = max(0.1, float(search_timeout_s))
         self._tracker: Optional[OpenCvBboxTracker] = None
         self._track_bbox_xywh: Optional[BBoxXYWH] = None
         self._last_status_mono = 0.0
         self._last_reinit_mono = 0.0
         self._last_frame_seq = 0
+        self._search_deadline = 0.0
 
     def start_tracking(self, target_name: str, timeout_s: float) -> None:
         target = (target_name or "").strip().lower()
@@ -57,6 +60,7 @@ class TrackSupervisor:
             self._deadline = monotonic() + max(0.1, float(timeout_s))
             self._tracker = None
             self._track_bbox_xywh = None
+            self._search_deadline = 0.0
             self._set_state("ACQUIRE", reason="start")
         self._wakeup.set()
 
@@ -68,6 +72,7 @@ class TrackSupervisor:
             self._deadline = 0.0
             self._tracker = None
             self._track_bbox_xywh = None
+            self._search_deadline = 0.0
             self._set_state("IDLE", reason="stop")
         self._wakeup.set()
 
@@ -103,7 +108,14 @@ class TrackSupervisor:
                 continue
 
             if state == "SEARCH":
-                self._wakeup.wait(timeout=0.5)
+                if self._try_acquire():
+                    self._set_state("TRACK", reason="reacquired")
+                    continue
+                if self._search_deadline and monotonic() >= self._search_deadline:
+                    self._set_state("ABORT", reason="search_timeout")
+                    self._set_state("IDLE", reason="search_done")
+                    continue
+                self._wakeup.wait(timeout=0.2)
                 self._wakeup.clear()
                 continue
 
@@ -242,6 +254,8 @@ class TrackSupervisor:
             if new_state == self._state:
                 return
             self._state = new_state
+            if new_state == "SEARCH":
+                self._search_deadline = monotonic() + self._search_timeout_s
         self._publish_status(state=new_state, reason=reason)
 
     def _publish_status(
