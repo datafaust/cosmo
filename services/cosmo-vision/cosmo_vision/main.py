@@ -235,7 +235,7 @@ def main():
     tracker_kind = env_str("TRACKER_KIND", "KCF")
     tracker_reinit_s = env_float("TRACKER_REINIT_S", 0.0)
     track_status_hz = env_float("TRACK_STATUS_HZ", 5.0)
-    track_update_hz = env_float("TRACK_UPDATE_HZ", 0.0)
+    track_update_hz = env_float("TRACK_UPDATE_HZ", 15.0)
     track_status_debug = env_bool("TRACK_STATUS_DEBUG", False)
     track_search_timeout_s = env_float("TRACK_SEARCH_TIMEOUT_S", 10.0)
     perf_counters_enable = env_bool("VISION_PERF_COUNTERS", True)
