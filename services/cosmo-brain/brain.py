@@ -64,6 +64,7 @@ DEFAULT_TOPIC_BRAIN_DECISION = "cosmo/brain/decision"
 DEFAULT_TOPIC_BRAIN_HANDLED = "cosmo/brain/handled"
 DEFAULT_TOPIC_VISION_ENROLL_REQUEST = "cosmo/vision/enroll_request"
 DEFAULT_TOPIC_VISION_MODE = "cosmo/vision/mode"
+DEFAULT_TOPIC_VISION_TRACK_STATUS = "cosmo/vision/track_status"
 
 
 
@@ -863,7 +864,12 @@ def on_connect(client, userdata, flags, reason_code, properties):
     res, mid = client.subscribe(sub_topic, qos=0)
     print(f"[brain] subscribe '{sub_topic}' -> res={res} mid={mid}")
 
-    for t in (cfg["TOPIC_FACE_IDENTIFIED"], cfg["TOPIC_FACE_LOST"], cfg["TOPIC_TRANSCRIPT"]):
+    for t in (
+        cfg["TOPIC_FACE_IDENTIFIED"],
+        cfg["TOPIC_FACE_LOST"],
+        cfg["TOPIC_TRANSCRIPT"],
+        cfg["TOPIC_VISION_TRACK_STATUS"],
+    ):
         res2, mid2 = client.subscribe(t, qos=0)
         print(f"[brain] subscribe '{t}' -> res={res2} mid={mid2}")
 
@@ -1048,6 +1054,29 @@ def on_message(client, userdata, msg):
         handle_transcript_message(client, db=db, cfg=cfg, facts=facts, payload=payload)
         return
 
+    # --- Vision track status ---
+    if msg.topic == cfg["TOPIC_VISION_TRACK_STATUS"]:
+        corr_id = uuid.uuid4().hex[:12]
+        state = str(payload.get("state", "unknown") or "unknown")
+        target = payload.get("target")
+        reason = payload.get("reason")
+        ts = int(payload.get("ts", now_ts()))
+
+        print(f"[brain] track_status @ {ts}: state={state} target={target} reason={reason}")
+
+        if cfg["BRAIN_TELEMETRY_ENABLE"]:
+            ev = _make_event(
+                event="vision_track_status",
+                summary=f"track_status {state} target={target}",
+                ts=ts,
+                corr_id=corr_id,
+                state=state,
+                target=target,
+                reason=reason,
+            )
+            publish_json(client, cfg["TOPIC_BRAIN_EVENT"], ev, retain=False)
+        return
+
     # --- Face lost ---
     if msg.topic == cfg["TOPIC_FACE_LOST"]:
         corr_id = uuid.uuid4().hex[:12]
@@ -1114,6 +1143,7 @@ def main():
         "TOPIC_BRAIN_HANDLED": os.getenv("MQTT_TOPIC_BRAIN_HANDLED", DEFAULT_TOPIC_BRAIN_HANDLED),
         "TOPIC_VISION_ENROLL_REQUEST" : os.getenv("MQTT_TOPIC_VISION_ENROLL_REQUEST", DEFAULT_TOPIC_VISION_ENROLL_REQUEST),
         "TOPIC_VISION_MODE": os.getenv("MQTT_TOPIC_VISION_MODE", DEFAULT_TOPIC_VISION_MODE),
+        "TOPIC_VISION_TRACK_STATUS": os.getenv("MQTT_TOPIC_VISION_TRACK_STATUS", DEFAULT_TOPIC_VISION_TRACK_STATUS),
         # Fact controls
         "FACT_REQUIRE_PREFIX": getenv_bool("FACT_REQUIRE_PREFIX", True),
         "FACT_ALLOW_BARE_STATEMENTS": getenv_bool("FACT_ALLOW_BARE_STATEMENTS", False),
@@ -1149,6 +1179,7 @@ def main():
     print(f"[brain] connecting MQTT {cfg['MQTT_HOST']}:{cfg['MQTT_PORT']}")
     print(f"[brain] enroll_topic={cfg['TOPIC_VISION_ENROLL_REQUEST']}")
     print(f"[brain] vision_mode_topic={cfg['TOPIC_VISION_MODE']}")
+    print(f"[brain] vision_track_status_topic={cfg['TOPIC_VISION_TRACK_STATUS']}")
 
 
 
