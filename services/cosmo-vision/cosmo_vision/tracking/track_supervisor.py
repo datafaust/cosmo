@@ -8,8 +8,8 @@ from ..mqttbus import MqttBus
 from ..utilities import Pacer, PerfCounters, bbox_iou
 from .association import select_person_bbox_for_face, xyxy_to_xywh
 from .follow_control import FollowControl
-from .motion_publisher import MotionPublisher
 from .opencv_tracker import OpenCvBboxTracker
+from .uart_motion_publisher import UartMotionPublisher
 
 
 log = logging.getLogger("vision.track")
@@ -38,7 +38,12 @@ class TrackSupervisor:
         track_center_deadband: float,
         track_bbox_h_target: float,
         track_ema_alpha: float,
-        motion_topic: str,
+        track_uart_enable: bool,
+        track_uart_port: str,
+        track_uart_baud: int,
+        track_uart_hz: float,
+        track_uart_read_timeout_s: float,
+        track_uart_write_timeout_s: float,
         counters: Optional[PerfCounters] = None,
     ) -> None:
         self._store = store
@@ -65,7 +70,15 @@ class TrackSupervisor:
         self._last_frame_seq = 0
         self._search_deadline = 0.0
         self._track_pacer: Optional[Pacer] = None
-        self._motion = MotionPublisher(bus, topic=motion_topic, src="vision_track")
+        self._motion = UartMotionPublisher(
+            enabled=track_uart_enable,
+            port=track_uart_port,
+            baud=track_uart_baud,
+            hz=track_uart_hz,
+            read_timeout_s=track_uart_read_timeout_s,
+            write_timeout_s=track_uart_write_timeout_s,
+            stop=self._stop,
+        )
         self._follow = FollowControl(
             v_max=track_v_max,
             w_max=track_w_max,

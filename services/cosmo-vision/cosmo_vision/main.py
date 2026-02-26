@@ -244,7 +244,12 @@ def main():
     track_center_deadband = env_float("TRACK_CENTER_DEADBAND", 0.08)
     track_bbox_h_target = env_float("TRACK_BBOX_H_TARGET", 160.0)
     track_ema_alpha = env_float("TRACK_EMA_ALPHA", 0.4)
-    motion_topic = env_str("MQTT_TOPIC_MOTION_CMD", "cosmo/motion/cmd_vel")
+    track_uart_enable = env_bool("TRACK_UART_ENABLE", True)
+    track_uart_port = env_str("TRACK_UART_PORT", "/dev/serial0")
+    track_uart_baud = env_int("TRACK_UART_BAUD", 115200)
+    track_uart_hz = env_float("TRACK_UART_HZ", 12.0)
+    track_uart_read_timeout_s = env_float("TRACK_UART_READ_TIMEOUT_S", 0.05)
+    track_uart_write_timeout_s = env_float("TRACK_UART_WRITE_TIMEOUT_S", 0.2)
     perf_counters_enable = env_bool("VISION_PERF_COUNTERS", True)
     counters = PerfCounters() if perf_counters_enable else None
     log.info(
@@ -262,6 +267,15 @@ def main():
         track_center_deadband,
         track_bbox_h_target,
         track_ema_alpha,
+    )
+    log.info(
+        "track uart enable=%s port=%s baud=%d hz=%.2f read_timeout_s=%.2f write_timeout_s=%.2f",
+        track_uart_enable,
+        track_uart_port,
+        track_uart_baud,
+        track_uart_hz,
+        track_uart_read_timeout_s,
+        track_uart_write_timeout_s,
     )
     hud_poller = None
     mode_state = ModeState(
@@ -292,7 +306,12 @@ def main():
         track_center_deadband=track_center_deadband,
         track_bbox_h_target=track_bbox_h_target,
         track_ema_alpha=track_ema_alpha,
-        motion_topic=motion_topic,
+        track_uart_enable=track_uart_enable,
+        track_uart_port=track_uart_port,
+        track_uart_baud=track_uart_baud,
+        track_uart_hz=track_uart_hz,
+        track_uart_read_timeout_s=track_uart_read_timeout_s,
+        track_uart_write_timeout_s=track_uart_write_timeout_s,
         counters=counters,
     )
 
