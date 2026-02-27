@@ -34,7 +34,7 @@ options = ObjectDetectorOptions(
     base_options=BaseOptions(model_asset_path=model_path),
     max_results=3,
     running_mode=VisionRunningMode.VIDEO,
-    category_allowlist=["person", "cat", "stove", "refrigerator", "oven", "microwave", "phone"],
+    #category_allowlist=["person", "cat", "stove", "refrigerator", "oven", "microwave", "phone"],
 )
 
 
