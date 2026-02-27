@@ -209,6 +209,7 @@ def publish_vision_mode(
     session_id: Optional[str] = None,
     corr_id: Optional[str] = None,
     target: Optional[str] = None,
+    target_kind: Optional[str] = None,
 ) -> None:
     payload: Dict[str, Any] = {
         "ts": int(ts),
@@ -223,6 +224,8 @@ def publish_vision_mode(
         payload["corr_id"] = corr_id
     if target:
         payload["target"] = target
+    if target_kind:
+        payload["target_kind"] = target_kind
 
     publish_json(client, topic, payload, retain=False)
 
@@ -469,6 +472,10 @@ _RE_TRACK_ON = re.compile(
     r"^\s*start\s+track(?:ing)?(?:\s+mode)?(?:\s+(?P<target>.+?))?\s*$",
     re.I
 )
+_RE_TRACK_OBJECT_ON = re.compile(
+    r"^\s*start\s+track(?:ing)?(?:\s+mode)?\s+object\s+(?P<target>.+?)\s*$",
+    re.I,
+)
 _RE_TRACK_OFF = re.compile(
     r"^\s*stop\s+track(?:ing)?(?:\s+mode)?\s*$",
     re.I
@@ -476,13 +483,25 @@ _RE_TRACK_OFF = re.compile(
 
 def _try_parse_track_mode_intent(text: str) -> Optional[Dict[str, Any]]:
     t = (text or "").strip()
+    m_obj_on = _RE_TRACK_OBJECT_ON.match(t)
+    if m_obj_on:
+        target = (m_obj_on.group("target") or "").strip().lower()
+        if not target:
+            return {"type": "track_mode", "enabled": True, "error": "missing_target"}
+        return {
+            "type": "track_mode",
+            "enabled": True,
+            "target": target,
+            "target_kind": "object_label",
+        }
+
     m_on = _RE_TRACK_ON.match(t)
     if m_on:
         raw = m_on.group("target")
         target = raw.strip().lower() if raw else None
         if not target:
             return {"type": "track_mode", "enabled": True, "error": "missing_target"}
-        payload: Dict[str, Any] = {"type": "track_mode", "enabled": True}
+        payload: Dict[str, Any] = {"type": "track_mode", "enabled": True, "target_kind": "person_name"}
         if target:  # only include if non-empty
             payload["target"] = target
         return payload
@@ -652,6 +671,7 @@ def handle_transcript_message(
             return
 
         target = track_intent.get("target")
+        target_kind = (track_intent.get("target_kind") or "person_name").strip()
         enabled = bool(track_intent.get("enabled", False))
         ack_handled(True, "vision_track_mode_on" if enabled else "vision_track_mode_off")
 
@@ -666,6 +686,7 @@ def handle_transcript_message(
             session_id=session_id or None,
             corr_id=corr_id,
             target=target if enabled else None,
+            target_kind=target_kind if enabled else None,
         )
 
         publish_say(
@@ -683,6 +704,8 @@ def handle_transcript_message(
             }
             if target:
                 meta["target"] = target
+            if target_kind:
+                meta["target_kind"] = target_kind
             log_task(
                 db,
                 "vision_mode",
