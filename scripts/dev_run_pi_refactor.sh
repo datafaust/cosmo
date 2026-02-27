@@ -19,6 +19,7 @@ echo "[dev] Repo root: ${ROOT}"
 : "${START_AUDIO:=1}"
 : "${START_VISION:=1}"
 : "${START_HUD:=1}"
+: "${START_MOTOR_CONTROL:=1}"
 
 # Optional vision preview flags (env-controlled)
 : "${VISION_PREVIEW:=0}"               # 1 to enable
@@ -204,6 +205,12 @@ if [[ "${START_HUD}" == "1" ]]; then
   start_service "cosmo-hud" "services/cosmo-hud" "file" "hud.py"
 else
   echo "[dev] cosmo-hud disabled (START_HUD=0)"
+fi
+
+if [[ "${START_MOTOR_CONTROL}" == "1" ]]; then
+  start_service "cosmo-motor-control" "services/cosmo-motor-control" "module" "cosmo_motor_control"
+else
+  echo "[dev] cosmo-motor-control disabled (START_MOTOR_CONTROL=0)"
 fi
 
 echo "[dev] All requested services launched."
