@@ -173,7 +173,7 @@ def frame_producer(
                             if face_fresh:
                                 draw_labels(annotated, face_dets)
                             if obj_fresh:
-                                draw_labels(annotated, obj_dets)
+                                draw_labels(annotated, obj_dets, show_score=True)
                             overlay_jpg = encode_jpeg(annotated, quality=vision_preview_quality)
                             if overlay_jpg:
                                 last_overlay_jpg = overlay_jpg
