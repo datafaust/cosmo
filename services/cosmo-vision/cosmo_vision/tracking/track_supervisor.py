@@ -19,6 +19,10 @@ log = logging.getLogger("vision.track")
 
 BBoxXYXY = Tuple[float, float, float, float]
 BBoxXYWH = Tuple[float, float, float, float]
+DetectionCandidate = Tuple[BBoxXYXY, float]
+
+TARGET_KIND_PERSON = "person_name"
+TARGET_KIND_OBJECT = "object_label"
 
 
 class TrackSupervisor:
@@ -54,6 +58,7 @@ class TrackSupervisor:
         self._wakeup = threading.Event()
         self._state = "IDLE"
         self._target: Optional[str] = None
+        self._target_kind = TARGET_KIND_PERSON
         self._deadline = 0.0
         self._tracker_kind = tracker_kind
         self._tracker_reinit_s = float(tracker_reinit_s)
@@ -83,13 +88,17 @@ class TrackSupervisor:
             ema_alpha=track_ema_alpha,
         )
 
-    def start_tracking(self, target_name: str, timeout_s: float) -> None:
+    def start_tracking(self, target_name: str, timeout_s: float, target_kind: str = TARGET_KIND_PERSON) -> None:
         target = (target_name or "").strip().lower()
         if not target:
             log.warning("start_tracking ignored (missing target)")
             return
+        kind = (target_kind or TARGET_KIND_PERSON).strip().lower()
+        if kind != TARGET_KIND_OBJECT:
+            kind = TARGET_KIND_PERSON
         with self._lock:
             self._target = target
+            self._target_kind = kind
             self._deadline = monotonic() + max(0.1, float(timeout_s))
             self._tracker = None
             self._track_bbox_xywh = None
@@ -106,6 +115,7 @@ class TrackSupervisor:
             if self._state == "IDLE":
                 return
             self._target = None
+            self._target_kind = TARGET_KIND_PERSON
             self._deadline = 0.0
             self._tracker = None
             self._track_bbox_xywh = None
@@ -173,22 +183,19 @@ class TrackSupervisor:
         target = self._target
         if not target:
             return False
+        target_kind = self._target_kind
 
-        face_bbox = self._get_face_bbox_for_target(target)
-        if face_bbox is None:
+        candidate_bbox = self._get_acquire_candidate_bbox(target=target, target_kind=target_kind)
+        if candidate_bbox is None:
             return False
 
-        person_bboxes, _ = self._get_person_bboxes()
-        person_bbox = select_person_bbox_for_face(face_bbox, person_bboxes)
-        if person_bbox is None:
-            return False
 
         frame = self._store.read_latest_frame()
         if frame is None or frame.latest_frame is None:
             return False
 
         tracker = OpenCvBboxTracker(self._tracker_kind)
-        bbox_xywh = xyxy_to_xywh(person_bbox)
+        bbox_xywh = xyxy_to_xywh(candidate_bbox)
         if not tracker.init(frame.latest_frame, bbox_xywh):
             return False
 
@@ -260,14 +267,19 @@ class TrackSupervisor:
         if (now - self._last_reinit_mono) < self._tracker_reinit_s:
             return
 
-        person_bboxes, person_ts = self._get_person_bboxes()
-        if not person_bboxes:
+        target = self._target
+        if not target:
             return
-        if person_ts and (now - person_ts) > 1.0:
+        target_kind = self._target_kind
+
+        candidates, dets_ts = self._get_reinit_candidates(target=target, target_kind=target_kind)
+        if not candidates:
+            return
+        if dets_ts and (now - dets_ts) > 1.0:
             return
 
         track_xyxy = self._xywh_to_xyxy(bbox_xywh)
-        best_bbox = self._best_overlap_person_bbox(track_xyxy, person_bboxes, min_iou=0.10)
+        best_bbox = self._select_reacquire_candidate(track_xyxy, candidates, min_iou=0.10)
         if best_bbox is None:
             return
 
@@ -285,33 +297,78 @@ class TrackSupervisor:
         return None
 
     def _get_person_bboxes(self) -> Tuple[List[BBoxXYXY], float]:
+        people, ts = self._get_person_candidates()
+        return [bbox for bbox, _ in people], ts
+
+    def _get_person_candidates(self) -> Tuple[List[DetectionCandidate], float]:
         dets, ts = self._store.get_object_detections()
-        out: List[BBoxXYXY] = []
+        out: List[DetectionCandidate] = []
         for det in dets:
             label = (det.label or "").strip().lower()
             if label != "person":
                 continue
             box = det.box
-            out.append((float(box.x1), float(box.y1), float(box.x2), float(box.y2)))
+            out.append(((float(box.x1), float(box.y1), float(box.x2), float(box.y2)), float(det.score or 0.0)))
         return out, float(ts)
 
-    def _best_overlap_person_bbox(
+    def _get_object_candidates_for_target(self, target: str) -> Tuple[List[DetectionCandidate], float]:
+        wanted = self._normalize_object_label(target)
+        dets, ts = self._store.get_object_detections()
+        out: List[DetectionCandidate] = []
+        for det in dets:
+            label = self._normalize_object_label(det.label or "")
+            if label != wanted:
+                continue
+            box = det.box
+            out.append(((float(box.x1), float(box.y1), float(box.x2), float(box.y2)), float(det.score or 0.0)))
+        return out, float(ts)
+
+    def _get_acquire_candidate_bbox(self, *, target: str, target_kind: str) -> Optional[BBoxXYXY]:
+        if target_kind == TARGET_KIND_OBJECT:
+            candidates, _ = self._get_object_candidates_for_target(target)
+            return self._select_highest_score_candidate(candidates)
+
+        face_bbox = self._get_face_bbox_for_target(target)
+        if face_bbox is None:
+            return None
+        person_bboxes, _ = self._get_person_bboxes()
+        return select_person_bbox_for_face(face_bbox, person_bboxes)
+
+    def _get_reinit_candidates(self, *, target: str, target_kind: str) -> Tuple[List[DetectionCandidate], float]:
+        if target_kind == TARGET_KIND_OBJECT:
+            return self._get_object_candidates_for_target(target)
+        return self._get_person_candidates()
+
+    def _select_highest_score_candidate(self, candidates: List[DetectionCandidate]) -> Optional[BBoxXYXY]:
+        if not candidates:
+            return None
+        best_bbox, _ = max(candidates, key=lambda c: c[1])
+        return best_bbox
+
+    def _select_reacquire_candidate(
         self,
         track_bbox: BBoxXYXY,
-        person_bboxes: List[BBoxXYXY],
+        candidates: List[DetectionCandidate],
         *,
         min_iou: float,
     ) -> Optional[BBoxXYXY]:
-        best_bbox = None
+        best_iou_bbox = None
         best_iou = 0.0
-        for b in person_bboxes:
+        for b, _ in candidates:
             s = bbox_iou(track_bbox, b)
             if s > best_iou:
                 best_iou = s
-                best_bbox = b
-        if best_bbox is not None and best_iou >= min_iou:
-            return best_bbox
-        return None
+                best_iou_bbox = b
+        if best_iou_bbox is not None and best_iou >= min_iou:
+            return best_iou_bbox
+        return self._select_highest_score_candidate(candidates)
+
+    def _normalize_object_label(self, label: str) -> str:
+        alias_map = {
+            "ball": "sports ball",
+        }
+        normalized = (label or "").strip().lower()
+        return alias_map.get(normalized, normalized)
 
     def _xywh_to_xyxy(self, b: BBoxXYWH) -> BBoxXYXY:
         x, y, w, h = b
@@ -342,12 +399,14 @@ class TrackSupervisor:
         with self._lock:
             current_state = self._state
             target = self._target
+            target_kind = self._target_kind
         if state == "TRACK" and (current_state != "TRACK" or not target):
             return
 
         payload = {
             "state": state,
             "target": target,
+            "target_kind": target_kind,
             "ts": int(time()),
         }
         if reason:
