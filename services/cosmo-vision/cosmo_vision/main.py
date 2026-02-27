@@ -116,8 +116,8 @@ def frame_producer(
                 counters.inc("frames_captured")
             # Some camera stacks can yield RGB even when BGR was requested.
             # Enabled by default for color correctness, but still configurable.
-            #if platf == "Linux" and camera_rgb_to_bgr:
-            #    frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+            if platf == "Linux" and camera_rgb_to_bgr:
+                frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
             t_cap1 = perf_counter()
 
             frame_ts_ms = calculate_frame_ts(t0, monotonic())
