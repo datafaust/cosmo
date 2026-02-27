@@ -1,5 +1,3 @@
-cd /path/to/your/repo
-cat > AGENTS.md <<'EOF'
 # AGENTS.md — Repo instructions for Codex
 
 ## Goals
@@ -23,4 +21,3 @@ cat > AGENTS.md <<'EOF'
 ## Git expectations
 - Use a descriptive branch name.
 - Commit messages: concise and scoped.
-EOF

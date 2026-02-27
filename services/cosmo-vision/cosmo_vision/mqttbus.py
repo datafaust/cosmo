@@ -28,6 +28,7 @@ class MqttPublisher:
             "obj_dets": env_str("MQTT_TOPIC_OBJECT_DETECTIONS", "cosmo/vision/object_detections"),
             "vision_mode": env_str("MQTT_TOPIC_VISION_MODE", "cosmo/vision/mode"),
             "vision_track_status": env_str("MQTT_TOPIC_VISION_TRACK_STATUS", "cosmo/vision/track_status"),
+            "motion_cmd": env_str("MQTT_TOPIC_MOTION_CMD", "cosmo/motion/cmd"),
         }
         publish_interval = env_float("PUBLISH_INTERVAL_SECONDS", 0.0)
 

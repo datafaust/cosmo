@@ -238,6 +238,14 @@ def main():
     track_update_hz = env_float("TRACK_UPDATE_HZ", 15.0)
     track_status_debug = env_bool("TRACK_STATUS_DEBUG", False)
     track_search_timeout_s = env_float("TRACK_SEARCH_TIMEOUT_S", 10.0)
+    track_control_hz = env_float("TRACK_CONTROL_HZ", 15.0)
+    track_v_max = env_float("TRACK_V_MAX", 0.25)
+    track_w_max = env_float("TRACK_W_MAX", 1.0)
+    track_center_deadband = env_float("TRACK_CENTER_DEADBAND", 0.05)
+    track_bbox_h_target = env_float("TRACK_BBOX_H_TARGET", 0.30)
+    track_ttl_ms = env_int("TRACK_TTL_MS", 400)
+    track_search_w = env_float("TRACK_SEARCH_W", 0.63)
+    track_ema_alpha = env_float("TRACK_EMA_ALPHA", 0.25)
     perf_counters_enable = env_bool("VISION_PERF_COUNTERS", True)
     counters = PerfCounters() if perf_counters_enable else None
     log.info(
@@ -248,6 +256,16 @@ def main():
         track_status_debug,
         tracker_reinit_s,
         track_search_timeout_s,
+    )
+    log.info(
+        "track control hz=%.2f v_max=%.2f w_max=%.2f deadband=%.3f h_target=%.3f ttl_ms=%d search_w=%.2f",
+        track_control_hz,
+        track_v_max,
+        track_w_max,
+        track_center_deadband,
+        track_bbox_h_target,
+        track_ttl_ms,
+        track_search_w,
     )
     hud_poller = None
     mode_state = ModeState(
@@ -272,6 +290,14 @@ def main():
         search_timeout_s=track_search_timeout_s,
         track_update_hz=track_update_hz,
         track_status_debug=track_status_debug,
+        track_control_hz=track_control_hz,
+        track_v_max=track_v_max,
+        track_w_max=track_w_max,
+        track_center_deadband=track_center_deadband,
+        track_bbox_h_target=track_bbox_h_target,
+        track_ttl_ms=track_ttl_ms,
+        track_search_w=track_search_w,
+        track_ema_alpha=track_ema_alpha,
         counters=counters,
     )
 
