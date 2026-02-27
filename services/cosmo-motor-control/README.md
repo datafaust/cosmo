@@ -22,6 +22,7 @@ python -m cosmo_motor_control
 - `UART_PORT` (default `/dev/serial0`)
 - `UART_BAUD` (default `115200`)
 - `UART_HZ` (default `50`)
+- `UART_RETRY_S` (default `2.0`)
 - `UART_DRIVE_FMT` (default `DRV,{v:.2f},{omega:.2f}`)
 - `UART_STOP_CMD` (default `STOP`)
 

@@ -112,6 +112,7 @@ class Config:
     uart_port: str
     uart_baud: int
     uart_hz: float
+    uart_retry_s: float
     cmd_ttl_ms: int
     v_max: float
     w_max: float
@@ -163,6 +164,7 @@ def build_config() -> Config:
         uart_port=env_str("UART_PORT", "/dev/serial0"),
         uart_baud=env_int("UART_BAUD", 115200),
         uart_hz=env_float("UART_HZ", 50.0),
+        uart_retry_s=env_float("UART_RETRY_S", 2.0),
         cmd_ttl_ms=env_int("CMD_TTL_MS", 400),
         v_max=env_float("V_MAX", 0.20),
         w_max=env_float("W_MAX", 0.80),
@@ -220,23 +222,50 @@ def uart_loop(
     force_stop: threading.Event,
     mqtt_client: mqtt.Client,
 ) -> None:
-    ser = serial.Serial(config.uart_port, config.uart_baud, timeout=0.05, write_timeout=0.2)
-    log.info("UART open %s @ %d", config.uart_port, config.uart_baud)
+    ser: Optional[serial.Serial] = None
 
     pacer = Pacer(1.0 / max(1.0, float(config.uart_hz)))
     last_state_active: Optional[bool] = None
     last_status_t = 0.0
 
-    def write_bytes(b: bytes) -> None:
+    def try_open_serial() -> Optional[serial.Serial]:
+        try:
+            s = serial.Serial(config.uart_port, config.uart_baud, timeout=0.05, write_timeout=0.2)
+            log.info("UART open %s @ %d", config.uart_port, config.uart_baud)
+            return s
+        except Exception as e:
+            log.warning("UART open failed (%s). Will retry in %.1fs", e, config.uart_retry_s)
+            return None
+
+    def write_bytes(b: bytes) -> bool:
+        nonlocal ser
+        if ser is None:
+            return False
         try:
             ser.write(b)
-        except Exception:
-            stop_event.set()
+            return True
+        except Exception as e:
+            log.warning("UART write failed (%s). Closing and retrying.", e)
+            try:
+                ser.close()
+            except Exception:
+                pass
+            ser = None
+            return False
 
     def send_stop() -> None:
+        if ser is None:
+            return
         write_bytes(config.uart_stop_cmd.encode("ascii", errors="ignore"))
 
     while not stop_event.is_set():
+        if ser is None:
+            ser = try_open_serial()
+            if ser is None:
+                if stop_event.wait(max(0.2, config.uart_retry_s)):
+                    break
+                continue
+
         if not pacer.wait(stop_event):
             break
 
@@ -315,7 +344,8 @@ def uart_loop(
     except Exception:
         pass
     try:
-        ser.close()
+        if ser is not None:
+            ser.close()
     except Exception:
         pass
 
