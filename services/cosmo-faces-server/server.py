@@ -67,7 +67,7 @@ OBJECT_MAX_RESULTS_DEFAULT = int(os.getenv("OBJECT_MAX_RESULTS_DEFAULT", "3"))
 FACE_MAX_RESULTS_DEFAULT = int(os.getenv("FACE_MAX_RESULTS_DEFAULT", "10"))
 
 # Hardcoded allowlist for now (you can expand later)
-OBJECT_ALLOWLIST = ["cat", "person"]
+OBJECT_ALLOWLIST = ["cat", "person", "sports ball", ]
 
 _object_detector = None
 _object_lock = threading.Lock()
