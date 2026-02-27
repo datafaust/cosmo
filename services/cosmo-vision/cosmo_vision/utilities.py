@@ -133,7 +133,7 @@ def encode_jpeg(frame_bgr: np.ndarray, quality: int = 80) -> Optional[bytes]:
 # FOR NOW: ADDED add_border, if true to draw_labels to make text more readable on varied backgrounds.
 # Trickles to overlay_jpeg, potentially elevate to overlay_jpeg for better control
 # for now not needed so set to false, but can enable if we find text is hard to read in some cases
-def draw_labels(frame, frame_dets, add_border=False):
+def draw_labels(frame, frame_dets, add_border=False, show_score=False):
     for det in frame_dets:
         x1, y1, x2, y2 = det.box.x1, det.box.y1, det.box.x2, det.box.y2
 
@@ -142,6 +142,11 @@ def draw_labels(frame, frame_dets, add_border=False):
 
         # Text settings
         text = str(det.label)
+        if show_score and det.score is not None:
+            try:
+                text = "{} {:.2f}".format(text, float(det.score))
+            except (TypeError, ValueError):
+                pass
         font = cv2.FONT_HERSHEY_SIMPLEX
         font_scale = 1.0
         text_thickness = 2
