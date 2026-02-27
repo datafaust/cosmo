@@ -1,3 +1,6 @@
+# TrackSupervisor: manages tracking state machine and OpenCV tracker instance
+# /cosmo_vision/tracking/track_supervisor.py
+
 import logging
 import threading
 from time import monotonic, time
