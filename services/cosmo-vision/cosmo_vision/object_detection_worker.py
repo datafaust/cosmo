@@ -34,7 +34,7 @@ def calculate_frame_ts(start, end):
     return int((end - start) * 1000)
 
 sess = requests.Session()  # for connection pooling
-#threshold = 0.45
+threshold = 0.45
 max_results = 3
 url = "http://10.2.1.137:8008/object/detect"  # TODO: config
 timeout_s = 2.0
