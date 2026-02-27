@@ -227,6 +227,7 @@ def uart_loop(
     pacer = Pacer(1.0 / max(1.0, float(config.uart_hz)))
     last_state_active: Optional[bool] = None
     last_status_t = 0.0
+    uart_open_attempts = 0
 
     def try_open_serial() -> Optional[serial.Serial]:
         try:
@@ -262,9 +263,15 @@ def uart_loop(
         if ser is None:
             ser = try_open_serial()
             if ser is None:
+                uart_open_attempts += 1
+                if uart_open_attempts >= 3:
+                    log.error("UART open failed %d times, exiting service.", uart_open_attempts)
+                    stop_event.set()
+                    break
                 if stop_event.wait(max(0.2, config.uart_retry_s)):
                     break
                 continue
+            uart_open_attempts = 0
 
         if not pacer.wait(stop_event):
             break
