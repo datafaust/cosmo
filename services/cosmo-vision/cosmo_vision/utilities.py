@@ -152,7 +152,7 @@ def draw_labels(frame, frame_dets, add_border=False, show_score=False):
         text_thickness = 2
 
         # Anchor point for text (slightly left of bbox edge, avoid y going negative / clipping)
-        org = (x2 - 10, max(y1, 20))
+        org = (x2 - 100, max(y1, 20))
 
         if add_border:
             # 1) Border / outline (black, thicker)
