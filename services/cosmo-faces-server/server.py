@@ -63,11 +63,11 @@ OBJECT_MODEL_PATH = os.getenv(
     os.path.join(BASE_DIR, "models", "ssd_mobilenet_v2.tflite"),
 )
 OBJECT_SCORE_DEFAULT = float(os.getenv("OBJECT_SCORE_DEFAULT", "0.45"))
-OBJECT_MAX_RESULTS_DEFAULT = int(os.getenv("OBJECT_MAX_RESULTS_DEFAULT", "3"))
+OBJECT_MAX_RESULTS_DEFAULT = int(os.getenv("OBJECT_MAX_RESULTS_DEFAULT", "10"))
 FACE_MAX_RESULTS_DEFAULT = int(os.getenv("FACE_MAX_RESULTS_DEFAULT", "10"))
 
 # Hardcoded allowlist for now (you can expand later)
-OBJECT_ALLOWLIST = ["cat", "person", "sports ball", "cell phone", "phone"]
+OBJECT_ALLOWLIST = ["cat", "person", "sports ball", "cell phone", "phone", "cellphone"]
 
 _object_detector = None
 _object_lock = threading.Lock()
