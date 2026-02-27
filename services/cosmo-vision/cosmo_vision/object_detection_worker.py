@@ -1,70 +1,21 @@
 # /cosmo-vision/cosmo_vision/detect_worker.py
-from pathlib import Path
-import mediapipe as mp
 import logging
 from threading import Event
 import threading
 from .framebuffer import FrameBuffer, CosmoDetection, ObjBBOX
-from time import perf_counter, monotonic, sleep
-import platform
+from time import monotonic
 import requests
 from .utilities import Pacer, PerfCounters
 from typing import Callable, Optional
 
-platf = platform.system()
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("object-detector")
 
-THIS_DIR = Path(__file__).resolve().parent          # .../cosmo/randd
-REPO_ROOT = THIS_DIR.parent                         # .../cosmo
-MODEL_PATH = REPO_ROOT / "models" / "ssd_mobilenet_v2.tflite"
-model_path = str(MODEL_PATH)
 LOG_EVERY_N = 30
 
 TARGET_HZ = 2
 det_period = 1.0 / TARGET_HZ # for 3 will be .333
 
-
-BaseOptions = mp.tasks.BaseOptions
-ObjectDetectorOptions = mp.tasks.vision.ObjectDetectorOptions
-VisionRunningMode = mp.tasks.vision.RunningMode
-
-options = ObjectDetectorOptions(
-    base_options=BaseOptions(model_asset_path=model_path),
-    max_results=3,
-    running_mode=VisionRunningMode.VIDEO,
-    #category_allowlist=["person", "cat", "stove", "refrigerator", "oven", "microwave", "phone"],
-)
-
-
-def make_detections(detector, frame_rgb, frame_ts_ms, enforce_conf_thresh=True, conf_thresh=0.5):
-    try:
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
-        detection_result = detector.detect_for_video(mp_image, frame_ts_ms)
-        dets = detection_result.detections or []
-        if enforce_conf_thresh:
-            dets = [d for d in dets if d.categories and d.categories[0].score >= conf_thresh]
-        return dets
-    except Exception:
-        log.exception("make_detections failed (frame_ts=%s)", frame_ts_ms)
-        return []
-
-
-def capture_detections(raw_detections, out: list[CosmoDetection]) -> None:
-    out.clear()
-    for det in raw_detections:
-        label = det.categories[0].category_name if det.categories else None
-        score = det.categories[0].score if det.categories else None
-
-        x1 = det.bounding_box.origin_x
-        y1 = det.bounding_box.origin_y
-        x2 = det.bounding_box.origin_x + det.bounding_box.width
-        y2 = det.bounding_box.origin_y + det.bounding_box.height
-
-        out.append(
-            CosmoDetection(label=label, score=score, box=ObjBBOX(int(x1), int(y1), int(x2), int(y2)))
-        )
 
 def parse_server_dets(dets_json) -> list[CosmoDetection]:
     out: list[CosmoDetection] = []
@@ -94,7 +45,6 @@ timeout_s = 2.0
 def detection_consumer(
     store: FrameBuffer,
     stop: Event,
-    detector,
     platf,
     *,
     enabled_fn: Optional[Callable[[], bool]] = None,
@@ -195,12 +145,10 @@ def run_detection_consumer(
     enabled_fn: Optional[Callable[[], bool]] = None,
     counters: Optional[PerfCounters] = None,
 ):
-    with mp.tasks.vision.ObjectDetector.create_from_options(options) as detector:
-        detection_consumer(
-            store,
-            stop,
-            detector,
-            platf,
-            enabled_fn=enabled_fn,
-            counters=counters,
-        )
+    detection_consumer(
+        store,
+        stop,
+        platf,
+        enabled_fn=enabled_fn,
+        counters=counters,
+    )
