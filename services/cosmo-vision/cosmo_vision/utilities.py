@@ -134,6 +134,7 @@ def encode_jpeg(frame_bgr: np.ndarray, quality: int = 80) -> Optional[bytes]:
 # Trickles to overlay_jpeg, potentially elevate to overlay_jpeg for better control
 # for now not needed so set to false, but can enable if we find text is hard to read in some cases
 def draw_labels(frame, frame_dets, add_border=False, show_score=False):
+    frame_h, frame_w = frame.shape[:2]
     for det in frame_dets:
         x1, y1, x2, y2 = det.box.x1, det.box.y1, det.box.x2, det.box.y2
 
@@ -151,8 +152,15 @@ def draw_labels(frame, frame_dets, add_border=False, show_score=False):
         font_scale = 1.0
         text_thickness = 2
 
-        # Anchor point for text (avoid y going negative / clipping)
-        org = (x1, max(y1, 20))
+        # Anchor point for text (right side of bbox, avoid clipping)
+        text_size = cv2.getTextSize(text, font, font_scale, text_thickness)[0]
+        text_w, text_h = text_size
+        pad = 6
+        org_x = x2 + pad
+        if org_x + text_w > frame_w:
+            org_x = max(0, frame_w - text_w - pad)
+        org_y = max(y1 + text_h, text_h + pad)
+        org = (org_x, org_y)
 
         if add_border:
             # 1) Border / outline (black, thicker)
