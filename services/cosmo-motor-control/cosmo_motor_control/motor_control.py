@@ -166,8 +166,8 @@ def build_config() -> Config:
         uart_hz=env_float("UART_HZ", 50.0),
         uart_retry_s=env_float("UART_RETRY_S", 2.0),
         cmd_ttl_ms=env_int("CMD_TTL_MS", 400),
-        v_max=env_float("V_MAX", 0.20),
-        w_max=env_float("W_MAX", 0.80),
+        v_max=env_float("V_MAX", 0.10),
+        w_max=env_float("W_MAX", 0.35),
         uart_drive_fmt=normalize_format(env_str("UART_DRIVE_FMT", "DRV,{v:.2f},{omega:.2f}")),
         uart_stop_cmd=normalize_format(env_str("UART_STOP_CMD", "STOP")),
     )

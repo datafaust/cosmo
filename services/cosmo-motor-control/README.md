@@ -27,7 +27,7 @@ python -m cosmo_motor_control
 - `UART_STOP_CMD` (default `STOP`)
 
 - `CMD_TTL_MS` (default `400`)
-- `V_MAX` (default `0.20`)
-- `W_MAX` (default `0.80`)
+- `V_MAX` (default `0.10`)
+- `W_MAX` (default `0.35`)
 
 Create a `config.env` in this folder if you want dotenv loading.
