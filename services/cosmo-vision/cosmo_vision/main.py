@@ -52,12 +52,23 @@ if platf == "Linux":
 def make_camera_capture(platf):
     if platf == "Linux":
         cap = Picamera2()
+        # Test profile for object classification experiments:
+        # - Higher spatial detail can improve small-object labels (e.g., phones).
+        # - Lower FPS reduces motion blur and keeps CPU more stable.
+        # Uncomment this block and comment the default cfg block below to try it.
+        #
         cfg = cap.create_video_configuration(
-            main={"size": (640, 360), "format": "BGR888"},
+            main={"size": (1280, 720), "format": "BGR888"},
             raw=None,
-            #controls={"FrameDurationLimits": (100000, 100000)}  # 10 fps
-            controls={"FrameDurationLimits": (33333, 40000)}  # allow 25–30 fps range
+            controls={"FrameDurationLimits": (66666, 80000)},  # ~12.5-15 fps
         )
+
+        # cfg = cap.create_video_configuration(
+        #     main={"size": (640, 360), "format": "BGR888"},
+        #     raw=None,
+        #     #controls={"FrameDurationLimits": (100000, 100000)}  # 10 fps
+        #     controls={"FrameDurationLimits": (33333, 40000)}  # allow 25–30 fps range
+        # )
         cap.configure(cfg)
         cap.start()
 
