@@ -72,6 +72,14 @@ static const int B_IN4 = 33;   // physical LEFT wheel
 static const bool INVERT_LEFT  = true;
 static const bool INVERT_RIGHT = true;
 
+// ---------------- Wheel encoders (2x decoding on A CHANGE) ----------------
+static const int ENCODER_LEFT_A  = 13;
+static const int ENCODER_LEFT_B  = 14;
+static const int ENCODER_RIGHT_A = 18;
+static const int ENCODER_RIGHT_B = 23;
+static const float ENCODER_COUNTS_PER_REV = 1380.0f;
+static const uint32_t ENCODER_SAMPLE_MS = 200;
+
 // ---------------- HC-SR04 pin map ----------------
 static const int SONAR_TRIG = 27;
 static const int SONAR_ECHO = 34; // input-only pin
@@ -128,6 +136,19 @@ volatile uint8_t  lastCmdSrc     = SRC_NONE;
 // Slewed motor commands actually applied
 float leftApplied  = 0.0f;
 float rightApplied = 0.0f;
+
+// Raw counts are written only by the encoder ISRs. Physical forward is negative on the right.
+static volatile int32_t encoderLeftRawCount = 0;
+static volatile int32_t encoderRightRawCount = 0;
+static int32_t encoderLeftCounts = 0;
+static int32_t encoderRightCounts = 0;
+static int32_t encoderPrevLeftCounts = 0;
+static int32_t encoderPrevRightCounts = 0;
+static float encoderLeftCountsPerSecond = 0.0f;
+static float encoderRightCountsPerSecond = 0.0f;
+static float encoderLeftRpm = 0.0f;
+static float encoderRightRpm = 0.0f;
+static uint32_t encoderLastSampleMs = 0;
 
 // Sonar state (public-facing)
 float    lastDistanceCm = -1.0f;   // EMA smoothed
@@ -267,6 +288,41 @@ static void stopAllMotorsNow() {
   targetTurn     = 0.0f;
   lastCmdMs      = millis();
   lastCmdSrc     = SRC_NONE;
+}
+
+// ===================== ENCODERS (TELEMETRY ONLY) =====================
+void IRAM_ATTR leftEncoderIsr() {
+  const uint32_t levels = REG_READ(GPIO_IN_REG);
+  encoderLeftRawCount += (((levels >> ENCODER_LEFT_A) & 1U) ==
+                          ((levels >> ENCODER_LEFT_B) & 1U)) ? 1 : -1;
+}
+
+void IRAM_ATTR rightEncoderIsr() {
+  const uint32_t levels = REG_READ(GPIO_IN_REG);
+  encoderRightRawCount += (((levels >> ENCODER_RIGHT_A) & 1U) ==
+                           ((levels >> ENCODER_RIGHT_B) & 1U)) ? 1 : -1;
+}
+
+static void sampleEncoders() {
+  const uint32_t nowMs = millis();
+  const uint32_t elapsedMs = nowMs - encoderLastSampleMs;
+  if (elapsedMs < ENCODER_SAMPLE_MS) return;
+
+  int32_t leftRaw, rightRaw;
+  noInterrupts();
+  leftRaw = encoderLeftRawCount;
+  rightRaw = encoderRightRawCount;
+  interrupts();
+
+  encoderLeftCounts = leftRaw;
+  encoderRightCounts = -rightRaw;
+  encoderLeftCountsPerSecond = (float)(encoderLeftCounts - encoderPrevLeftCounts) * 1000.0f / elapsedMs;
+  encoderRightCountsPerSecond = (float)(encoderRightCounts - encoderPrevRightCounts) * 1000.0f / elapsedMs;
+  encoderLeftRpm = encoderLeftCountsPerSecond * 60.0f / ENCODER_COUNTS_PER_REV;
+  encoderRightRpm = encoderRightCountsPerSecond * 60.0f / ENCODER_COUNTS_PER_REV;
+  encoderPrevLeftCounts = encoderLeftCounts;
+  encoderPrevRightCounts = encoderRightCounts;
+  encoderLastSampleMs = nowMs;
 }
 
 // ===================== SONAR (NON-BLOCKING) =====================
@@ -709,6 +765,14 @@ static void setupPins() {
 
   stopAllMotorsNow();
 
+  pinMode(ENCODER_LEFT_A, INPUT_PULLUP);
+  pinMode(ENCODER_LEFT_B, INPUT_PULLUP);
+  pinMode(ENCODER_RIGHT_A, INPUT_PULLUP);
+  pinMode(ENCODER_RIGHT_B, INPUT_PULLUP);
+  encoderLastSampleMs = millis();
+  attachInterrupt(digitalPinToInterrupt(ENCODER_LEFT_A), leftEncoderIsr, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENCODER_RIGHT_A), rightEncoderIsr, CHANGE);
+
   if (USE_SONAR) {
     pinMode(SONAR_TRIG, OUTPUT);
     digitalWrite(SONAR_TRIG, LOW);
@@ -847,7 +911,7 @@ static void setupWeb() {
     uint32_t uartAge = (USE_UART && lastUartRxMs > 0) ? (millis() - lastUartRxMs) : 999999;
 
     String j;
-    j.reserve(760);
+    j.reserve(1020);
     j += "{";
     j += "\"t\":"; j += String(targetThrottle, 2); j += ",";
     j += "\"r\":"; j += String(targetTurn, 2); j += ",";
@@ -855,6 +919,15 @@ static void setupWeb() {
     j += "\"lastCmdAgeMs\":"; j += String((unsigned long)(millis() - lastCmdMs)); j += ",";
     j += "\"leftApplied\":"; j += String(leftApplied, 2); j += ",";
     j += "\"rightApplied\":"; j += String(rightApplied, 2); j += ",";
+
+    j += "\"encoders\":{";
+    j += "\"leftCounts\":"; j += String((long)encoderLeftCounts); j += ",";
+    j += "\"rightCounts\":"; j += String((long)encoderRightCounts); j += ",";
+    j += "\"leftCountsPerSecond\":"; j += String(encoderLeftCountsPerSecond, 1); j += ",";
+    j += "\"rightCountsPerSecond\":"; j += String(encoderRightCountsPerSecond, 1); j += ",";
+    j += "\"leftRpm\":"; j += String(encoderLeftRpm, 1); j += ",";
+    j += "\"rightRpm\":"; j += String(encoderRightRpm, 1);
+    j += "},";
 
     j += "\"uart\":{";
     j += "\"enabled\":"; j += (USE_UART ? "true" : "false"); j += ",";
@@ -1034,6 +1107,7 @@ void setup() {
 void loop() {
   server.handleClient();
   uartRxLoop();
+  sampleEncoders();
 
   if (otaInProgress) {
     stopAllMotorsNow();
