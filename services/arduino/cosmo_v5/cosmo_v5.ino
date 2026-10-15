@@ -1,5 +1,5 @@
 /* 
-  cosmo_v5 release 5.2.1 (ESP32 DevKit) — AP-mode phone control + arcade drive
+  cosmo_v5 release 5.2.2 (ESP32 DevKit) — AP-mode phone control + arcade drive
   + L298N-mini / MX1508-style 4-IN driver (2 channels)
   + OPTIONAL HC-SR04 "front bumper" brake (robust / non-blocking)
   + UART link to Raspberry Pi (Serial2 on GPIO16/17) + echo + command parse
@@ -41,7 +41,7 @@ static const bool USE_PWM   = true;   // PWM motor drive (recommended)
 static const bool USE_UART  = true;   // Serial2 Pi link + echo + parse
 static const bool USE_OTA   = true;   // /update web OTA
 static const bool USE_PREFS = true;   // persist trim/gains in NVS
-static const bool CLOSED_LOOP_ENABLED = false; // recompile to enable encoder RPM control
+static const bool CLOSED_LOOP_ENABLED = true; // recompile to enable encoder RPM control
 // ================================================================
 
 // UART behavior toggles
