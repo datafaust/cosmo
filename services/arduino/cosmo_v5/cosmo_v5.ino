@@ -36,7 +36,7 @@
 #include <stdlib.h>
 
 // ===================== HARD FEATURE TOGGLES =====================
-static const bool USE_SONAR = true;   // enable HC-SR04 bumper logic
+static const bool USE_SONAR = false;   // enable HC-SR04 bumper logic
 static const bool USE_PWM   = true;   // PWM motor drive (recommended)
 static const bool USE_UART  = true;   // Serial2 Pi link + echo + parse
 static const bool USE_OTA   = true;   // /update web OTA
