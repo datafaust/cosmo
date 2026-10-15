@@ -1,5 +1,5 @@
 /* 
-  cosmo_v5 release 5.2.1 (ESP32 DevKit) — AP-mode phone control + arcade drive
+  cosmo_v5 release 5.2.2 (ESP32 DevKit) — AP-mode phone control + arcade drive
   + L298N-mini / MX1508-style 4-IN driver (2 channels)
   + OPTIONAL HC-SR04 "front bumper" brake (robust / non-blocking)
   + UART link to Raspberry Pi (Serial2 on GPIO16/17) + echo + command parse
@@ -41,6 +41,7 @@ static const bool USE_PWM   = true;   // PWM motor drive (recommended)
 static const bool USE_UART  = true;   // Serial2 Pi link + echo + parse
 static const bool USE_OTA   = true;   // /update web OTA
 static const bool USE_PREFS = true;   // persist trim/gains in NVS
+static const bool CLOSED_LOOP_ENABLED = true; // recompile to enable encoder RPM control
 // ================================================================
 
 // UART behavior toggles
@@ -92,6 +93,12 @@ static const uint32_t PWM_MAX       = (1UL << PWM_RES_BITS) - 1;
 static const float    DEADBAND        = 0.04f;
 static const uint32_t FAILSAFE_MS     = 400;
 static const float    SLEW_PER_UPDATE = 0.08f;
+static const float    TARGET_RPM_MAX  = 100.0f; // reference for a full-scale command
+static const float    SPEED_KP        = 0.004f; // PWM fraction per RPM
+static const float    SPEED_KI        = 0.006f; // PWM fraction per RPM-second
+static const float    SPEED_FF        = 0.45f;  // PWM fraction at TARGET_RPM_MAX
+static const float    START_PWM       = 0.75f;  // brief boost for motor dead zone
+static const float    INTEGRAL_LIMIT  = 0.30f;  // maximum integral PWM contribution
 
 // ---------------- Motor imbalance compensation ----------------
 // If mule drifts RIGHT, usually LEFT motor is stronger => reduce LEFT gain first (e.g. 0.95).
@@ -136,6 +143,13 @@ volatile uint8_t  lastCmdSrc     = SRC_NONE;
 // Slewed motor commands actually applied
 float leftApplied  = 0.0f;
 float rightApplied = 0.0f;
+static float leftSpeedCmd = 0.0f, rightSpeedCmd = 0.0f;
+static float targetRpmLeft = 0.0f, targetRpmRight = 0.0f;
+static float leftIntegral = 0.0f, rightIntegral = 0.0f;
+static float leftPrevTarget = 0.0f, rightPrevTarget = 0.0f;
+static uint32_t leftStartMs = 0, rightStartMs = 0;
+static uint32_t leftFeedbackMs = 0, rightFeedbackMs = 0;
+static uint32_t lastControlMs = 0;
 
 // Raw counts are written only by the encoder ISRs. Physical forward is negative on the right.
 static volatile int32_t encoderLeftRawCount = 0;
@@ -288,9 +302,16 @@ static void stopAllMotorsNow() {
   targetTurn     = 0.0f;
   lastCmdMs      = millis();
   lastCmdSrc     = SRC_NONE;
+  leftApplied = rightApplied = 0.0f;
+  leftSpeedCmd = rightSpeedCmd = 0.0f;
+  targetRpmLeft = targetRpmRight = 0.0f;
+  leftIntegral = rightIntegral = 0.0f;
+  leftPrevTarget = rightPrevTarget = 0.0f;
+  leftStartMs = rightStartMs = 0;
+  lastControlMs = encoderLastSampleMs;
 }
 
-// ===================== ENCODERS (TELEMETRY ONLY) =====================
+// ===================== ENCODERS =====================
 void IRAM_ATTR leftEncoderIsr() {
   const uint32_t levels = REG_READ(GPIO_IN_REG);
   encoderLeftRawCount += (((levels >> ENCODER_LEFT_A) & 1U) ==
@@ -303,10 +324,10 @@ void IRAM_ATTR rightEncoderIsr() {
                            ((levels >> ENCODER_RIGHT_B) & 1U)) ? 1 : -1;
 }
 
-static void sampleEncoders() {
+static bool sampleEncoders() {
   const uint32_t nowMs = millis();
   const uint32_t elapsedMs = nowMs - encoderLastSampleMs;
-  if (elapsedMs < ENCODER_SAMPLE_MS) return;
+  if (elapsedMs < (CLOSED_LOOP_ENABLED ? 50U : ENCODER_SAMPLE_MS)) return false;
 
   int32_t leftRaw, rightRaw;
   noInterrupts();
@@ -323,6 +344,36 @@ static void sampleEncoders() {
   encoderPrevLeftCounts = encoderLeftCounts;
   encoderPrevRightCounts = encoderRightCounts;
   encoderLastSampleMs = nowMs;
+  return true;
+}
+
+// Signed target and feedback are in physical-forward wheel RPM; output is a PWM fraction.
+static float speedPi(float target, float measured, float dt, uint32_t now,
+                     float& integral, float& previousTarget,
+                     uint32_t& startMs, uint32_t& feedbackMs) {
+  if (target == 0.0f) {
+    integral = previousTarget = 0.0f;
+    startMs = 0;
+    return 0.0f;
+  }
+  if (target * previousTarget <= 0.0f) {
+    integral = 0.0f;
+    startMs = feedbackMs = now;
+  }
+  previousTarget = target;
+  if (measured != 0.0f) feedbackMs = now;
+
+  const float sign = (target > 0.0f) ? 1.0f : -1.0f;
+  const float error = fabsf(target) - sign * measured;
+  const bool feedbackFresh = (now - feedbackMs) < 500U;
+  if (feedbackFresh) integral = clampf(integral + SPEED_KI * error * dt, -INTEGRAL_LIMIT, INTEGRAL_LIMIT);
+  else integral = 0.0f;
+
+  float pwm = SPEED_FF * fabsf(target) / TARGET_RPM_MAX + SPEED_KP * error + integral;
+  if (now - startMs < 250U && fabsf(target) >= 30.0f && fabsf(measured) < 5.0f)
+    pwm = max(pwm, START_PWM);
+  if (!feedbackFresh) pwm = min(pwm, START_PWM); // missing pulses cannot wind up the drive
+  return sign * clampf(pwm, 0.0f, 1.0f);
 }
 
 // ===================== SONAR (NON-BLOCKING) =====================
@@ -919,6 +970,11 @@ static void setupWeb() {
     j += "\"lastCmdAgeMs\":"; j += String((unsigned long)(millis() - lastCmdMs)); j += ",";
     j += "\"leftApplied\":"; j += String(leftApplied, 2); j += ",";
     j += "\"rightApplied\":"; j += String(rightApplied, 2); j += ",";
+    j += "\"closedLoopEnabled\":"; j += (CLOSED_LOOP_ENABLED ? "true" : "false"); j += ",";
+    j += "\"targetRpmLeft\":"; j += String(targetRpmLeft, 1); j += ",";
+    j += "\"targetRpmRight\":"; j += String(targetRpmRight, 1); j += ",";
+    j += "\"leftPwm\":"; j += String((int)(fabsf(leftApplied) * PWM_MAX)); j += ",";
+    j += "\"rightPwm\":"; j += String((int)(fabsf(rightApplied) * PWM_MAX)); j += ",";
 
     j += "\"encoders\":{";
     j += "\"leftCounts\":"; j += String((long)encoderLeftCounts); j += ",";
@@ -1032,15 +1088,20 @@ static void setupWeb() {
 }
 
 // ===================== DRIVE LOOP =====================
-static void updateDrive() {
+static void updateDrive(bool encoderSampled) {
   // keep sonar state machine moving
   sonarPoll();
 
   // failsafe
   if (millis() - lastCmdMs > FAILSAFE_MS) {
-    targetThrottle = 0.0f;
-    targetTurn = 0.0f;
-    lastCmdSrc = SRC_NONE;
+    stopAllMotorsNow();
+    uartSendStatMaybe(false);
+    return;
+  }
+  if (targetThrottle == 0.0f && targetTurn == 0.0f) {
+    stopAllMotorsNow();
+    uartSendStatMaybe(false);
+    return;
   }
 
   // Apply optional steering bias
@@ -1066,18 +1127,41 @@ static void updateDrive() {
     if (rightTarget > 0) rightTarget = 0;
   }
 
+  if (CLOSED_LOOP_ENABLED) {
+    // A zero command stops immediately; otherwise slew the requested wheel speeds.
+    if (leftTarget == 0.0f && rightTarget == 0.0f) {
+      stopAllMotorsNow();
+      return;
+    }
+    if (!encoderSampled) return;
+    const float dt = (encoderLastSampleMs - lastControlMs) * 0.001f;
+    lastControlMs = encoderLastSampleMs;
+    leftSpeedCmd = (leftTarget == 0.0f) ? 0.0f : slewToward(leftSpeedCmd, leftTarget, SLEW_PER_UPDATE);
+    rightSpeedCmd = (rightTarget == 0.0f) ? 0.0f : slewToward(rightSpeedCmd, rightTarget, SLEW_PER_UPDATE);
+    targetRpmLeft = leftSpeedCmd * TARGET_RPM_MAX;
+    targetRpmRight = rightSpeedCmd * TARGET_RPM_MAX;
+    const uint32_t now = millis();
+    leftApplied = speedPi(targetRpmLeft, encoderLeftRpm, dt, now,
+                          leftIntegral, leftPrevTarget, leftStartMs, leftFeedbackMs);
+    rightApplied = speedPi(targetRpmRight, encoderRightRpm, dt, now,
+                           rightIntegral, rightPrevTarget, rightStartMs, rightFeedbackMs);
+    if (INVERT_LEFT) leftApplied = -leftApplied;
+    if (INVERT_RIGHT) rightApplied = -rightApplied;
+    leftApplied = applyGain(leftApplied, leftGain);
+    rightApplied = applyGain(rightApplied, rightGain);
+  } else {
+    // Map logical forward to your physical wiring
+    if (INVERT_LEFT)  leftTarget  = -leftTarget;
+    if (INVERT_RIGHT) rightTarget = -rightTarget;
 
-  // Map logical forward to your physical wiring
-  if (INVERT_LEFT)  leftTarget  = -leftTarget;
-  if (INVERT_RIGHT) rightTarget = -rightTarget;
+    // Apply per-motor gain (THIS fixes drift without encoders)
+    leftTarget  = applyGain(leftTarget,  leftGain);
+    rightTarget = applyGain(rightTarget, rightGain);
 
-  // Apply per-motor gain (THIS fixes drift without encoders)
-  leftTarget  = applyGain(leftTarget,  leftGain);
-  rightTarget = applyGain(rightTarget, rightGain);
-
-  // Slew + drive
-  leftApplied  = slewToward(leftApplied,  leftTarget,  SLEW_PER_UPDATE);
-  rightApplied = slewToward(rightApplied, rightTarget, SLEW_PER_UPDATE);
+    // Slew + drive
+    leftApplied  = slewToward(leftApplied,  leftTarget,  SLEW_PER_UPDATE);
+    rightApplied = slewToward(rightApplied, rightTarget, SLEW_PER_UPDATE);
+  }
 
   // Route logical LEFT/RIGHT commands to the wheels they physically drive.
   // Driver A is wired to the physical RIGHT wheel.
@@ -1107,7 +1191,7 @@ void setup() {
 void loop() {
   server.handleClient();
   uartRxLoop();
-  sampleEncoders();
+  const bool encoderSampled = sampleEncoders();
 
   if (otaInProgress) {
     stopAllMotorsNow();
@@ -1115,6 +1199,6 @@ void loop() {
     return;
   }
 
-  updateDrive();
+  updateDrive(encoderSampled);
   delay(1);
 }

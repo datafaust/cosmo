@@ -1,0 +1,8 @@
+elapsed_s,utc,phase,requested_throttle,reported_throttle,cmd_source,last_cmd_age_ms,closed_loop_enabled,target_rpm_left,target_rpm_right,actual_rpm_left,actual_rpm_right,pwm_left,pwm_right,encoder_counts_left,encoder_counts_right,cmd_attempts,cmd_successes,cmd_failures,cmd_consecutive_failures,ms_since_cmd_success,last_cmd_rtt_ms,max_cmd_rtt_ms,max_cmd_success_gap_ms,debug_rtt_ms,debug_error
+0.031,2026-10-15T19:11:22.653+00:00,baseline,0.00,0.0,none,3,True,0.0,0.0,0.0,0.0,0,0,6426,6548,1,1,0,0,18.7,11.9,11.9,12.1,30.3,
+1.038,2026-10-15T19:11:23.660+00:00,baseline,0.00,0.0,none,3,True,0.0,0.0,0.0,0.0,0,0,6426,6548,10,10,0,0,110.7,25.3,29.7,114.0,35.6,
+2.029,2026-10-15T19:11:24.651+00:00,baseline,0.00,0.0,none,3,True,0.0,0.0,0.0,0.0,0,0,6426,6548,20,20,0,0,103.5,25.3,38.9,114.6,26.2,
+3.029,2026-10-15T19:11:25.651+00:00,80_rpm_1,0.80,0.0,none,3,True,0.0,0.0,0.0,0.0,0,0,6426,6548,30,30,0,0,113.8,14.9,38.9,114.6,28.1,
+4.015,2026-10-15T19:11:26.637+00:00,80_rpm_1,0.80,0.8,web,95,True,80.0,80.0,81.7,82.6,1755,1749,7477,7591,40,40,0,0,97.3,12.5,38.9,114.6,14.5,
+5.028,2026-10-15T19:11:27.650+00:00,80_rpm_1,0.80,0.8,web,6,True,80.0,80.0,87.8,89.6,1503,1451,9467,9611,51,51,0,0,0.5,26.8,38.9,114.6,26.8,
+6.017,2026-10-15T19:11:28.639+00:00,finished,0.00,0.8,web,101,True,80.0,80.0,76.5,78.3,1652,1581,11346,11508,60,60,0,0,104.3,12.6,38.9,114.6,16.5,
