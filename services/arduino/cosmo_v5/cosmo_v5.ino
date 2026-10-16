@@ -98,7 +98,7 @@ static const float    SPEED_KP        = 0.004f; // PWM fraction per RPM
 static const float    SPEED_KI        = 0.006f; // PWM fraction per RPM-second
 static const float    SPEED_FF        = 0.45f;  // PWM fraction at TARGET_RPM_MAX
 static const float    START_PWM       = 0.75f;  // brief boost for motor dead zone
-static const float    INTEGRAL_LIMIT  = 0.30f;  // maximum integral PWM contribution
+static const float    INTEGRAL_LIMIT  = 0.45f;  // maximum integral PWM contribution
 
 // ---------------- Motor imbalance compensation ----------------
 // If mule drifts RIGHT, usually LEFT motor is stronger => reduce LEFT gain first (e.g. 0.95).
@@ -366,10 +366,14 @@ static float speedPi(float target, float measured, float dt, uint32_t now,
   const float sign = (target > 0.0f) ? 1.0f : -1.0f;
   const float error = fabsf(target) - sign * measured;
   const bool feedbackFresh = (now - feedbackMs) < 500U;
-  if (feedbackFresh) integral = clampf(integral + SPEED_KI * error * dt, -INTEGRAL_LIMIT, INTEGRAL_LIMIT);
-  else integral = 0.0f;
-
-  float pwm = SPEED_FF * fabsf(target) / TARGET_RPM_MAX + SPEED_KP * error + integral;
+  float pwm = SPEED_FF * fabsf(target) / TARGET_RPM_MAX + SPEED_KP * error;
+  if (feedbackFresh) {
+    const float nextIntegral = clampf(integral + SPEED_KI * error * dt, -INTEGRAL_LIMIT, INTEGRAL_LIMIT);
+    if (!((pwm + nextIntegral > 1.0f && error > 0.0f) ||
+          (pwm + nextIntegral < 0.0f && error < 0.0f)))
+      integral = nextIntegral;
+  } else integral = 0.0f;
+  pwm += integral;
   if (now - startMs < 250U && fabsf(target) >= 30.0f && fabsf(measured) < 5.0f)
     pwm = max(pwm, START_PWM);
   if (!feedbackFresh) pwm = min(pwm, START_PWM); // missing pulses cannot wind up the drive
