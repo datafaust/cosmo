@@ -1,7 +1,7 @@
 /* 
   cosmo_v5 release 5.2.2 (ESP32 DevKit) — AP-mode phone control + arcade drive
   + L298N-mini / MX1508-style 4-IN driver (2 channels)
-  + OPTIONAL HC-SR04 "front bumper" brake (robust / non-blocking)
+  + VL53L5CX ToF diagnostics (no motor intervention)
   + UART link to Raspberry Pi (Serial2 on GPIO16/17) + echo + command parse
   + Web OTA firmware update (AP-mode friendly) at /update  (Basic Auth)
 
@@ -11,9 +11,7 @@
     IN3 = GPIO32   -> driver Motor B -> physical LEFT wheel
     IN4 = GPIO33   -> driver Motor B -> physical LEFT wheel
 
-  HC-SR04 (optional):
-    TRIG = GPIO27
-    ECHO = GPIO34 (input-only; ideal)  <-- through divider
+  VL53L5CX Qwiic: SDA = GPIO21, SCL = GPIO22, 3.3V, GND
 
   UART (Pi <-> ESP32):
     ESP32 RX2 = GPIO16  (connect to Pi TXD GPIO14, pin 8)
@@ -31,12 +29,13 @@
 #include <WebServer.h>
 #include <Update.h>
 #include <Preferences.h>
+#include <Wire.h>
+#include <SparkFun_VL53L5CX_Library.h>
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
 
 // ===================== HARD FEATURE TOGGLES =====================
-static const bool USE_SONAR = false;   // enable HC-SR04 bumper logic
 static const bool USE_PWM   = true;   // PWM motor drive (recommended)
 static const bool USE_UART  = true;   // Serial2 Pi link + echo + parse
 static const bool USE_OTA   = true;   // /update web OTA
@@ -81,9 +80,12 @@ static const int ENCODER_RIGHT_B = 23;
 static const float ENCODER_COUNTS_PER_REV = 1380.0f;
 static const uint32_t ENCODER_SAMPLE_MS = 200;
 
-// ---------------- HC-SR04 pin map ----------------
-static const int SONAR_TRIG = 27;
-static const int SONAR_ECHO = 34; // input-only pin
+// ---------------- VL53L5CX Qwiic ----------------
+static const int TOF_SDA = 21;
+static const int TOF_SCL = 22;
+static const uint8_t TOF_ADDRESS = 0x29;
+static const uint32_t TOF_STALE_MS = 500;
+static const uint32_t TOF_DIAG_PERIOD_MS = 1000;
 
 // ---------------- Control tuning ----------------
 static const uint32_t PWM_FREQ_HZ   = 1000;
@@ -125,21 +127,6 @@ static const uint32_t RECOVERY_SUCCESS_MS = 1000;
 static float leftGain  = 1.00f;   // 0.50 .. 1.50
 static float rightGain = 1.00f;   // 0.50 .. 1.50
 static float turnTrim  = 0.00f;   // -0.30 .. +0.30 (optional bias)
-
-// ---------------- Sonar behavior (bumper) ----------------
-// Distance policy
-static const float    STOP_CM          = 25.0f;
-static const float    MIN_VALID_CM     = 3.0f;
-
-// Sampling policy
-static const uint32_t SONAR_PERIOD_MS  = 80;
-static const uint32_t SONAR_TIMEOUT_US = 12000; // ~2m max range capture
-
-// Robust "miss" handling
-static const uint8_t  SONAR_MISS_LIMIT         = 10;   // require many consecutive misses
-static const uint32_t SONAR_STALE_MS           = 350;  // must be stale before braking on misses
-static const uint8_t  SONAR_CLOSE_CONFIRM      = 2;    // require 2 consecutive "close" hits
-static const uint32_t SONAR_STARTUP_GRACE_MS   = 1200; // grace at boot
 
 // --- UART telemetry (ESP32 -> Pi) ---
 static const uint32_t UART_STAT_PERIOD_MS = 200; // 5 Hz
@@ -196,27 +183,15 @@ static uint32_t forwardEligibleMs = 0, stallStartMs = 0, forwardSuccessMs = 0;
 static uint32_t recoveryStepMs = 0, cooldownStartMs = 0;
 static int32_t recoveryLeftStart = 0, recoveryRightStart = 0;
 
-// Sonar state (public-facing)
-float    lastDistanceCm = -1.0f;   // EMA smoothed
-float    lastRawCm      = -1.0f;   // last raw
-uint32_t lastPulseUs    = 0;
-uint32_t lastSonarMs    = 0;       // last time we TRIGGERED
-char     sonarStatus[32] = "disabled";
-
-// Robust bookkeeping
-uint32_t sonarLastGoodMs      = 0;  // last valid reading time
-uint8_t  sonarConsecMisses    = 0;  // consecutive invalid samples
-uint8_t  sonarConsecCloseHits = 0;  // consecutive close confirmations
-
-// Non-blocking capture state
-static volatile bool     sonarInFlight     = false;
-static volatile bool     sonarPulseReady   = false;
-static volatile bool     sonarAwaitFall    = false;
-static volatile uint32_t sonarRiseUs       = 0;
-static volatile uint32_t sonarPulseWidthUs = 0;
-static volatile uint32_t sonarDeadlineUs   = 0;
-static volatile uint8_t  sonarPreLevel     = 0;
-static volatile uint8_t  sonarPostLevel    = 0;
+// Only a compact snapshot crosses cores; the full grid stays in the sensor task.
+static SparkFun_VL53L5CX tof;
+static portMUX_TYPE tofMux = portMUX_INITIALIZER_UNLOCKED;
+static bool tofUnavailable = false;
+static uint32_t tofStartedMs = 0;
+static uint32_t tofFrameMs = 0;
+static uint8_t tofValidZones = 0;
+static int16_t tofMinMm = -1;
+static uint32_t lastTofDiagMs = 0;
 
 // UART debug state
 static uint32_t uartRxBytes = 0;
@@ -569,184 +544,87 @@ static bool checkForwardStall(uint32_t now) {
   return true;
 }
 
-// ===================== SONAR (NON-BLOCKING) =====================
-// Fast read for GPIO34 via register (GPIO34 is in GPIO_IN1: pins 32..39)
-static inline uint8_t fastReadEcho() {
-  uint32_t in1 = REG_READ(GPIO_IN1_REG);
-  return (in1 >> (SONAR_ECHO - 32)) & 0x1;
-}
-
-void IRAM_ATTR sonarEchoIsr() {
-  uint32_t now = micros();
-  uint8_t lvl = fastReadEcho();
-
-  if (lvl) {
-    sonarRiseUs = now;
-    sonarAwaitFall = true;
-  } else {
-    if (sonarAwaitFall) {
-      sonarPulseWidthUs = now - sonarRiseUs;
-      sonarPulseReady = true;
-      sonarAwaitFall = false;
+// ===================== TOF DIAGNOSTICS =====================
+// The library reads a full frame synchronously over I2C. Keep that work off the
+// Arduino loop core so a slow or disconnected sensor cannot delay motor control.
+static void tofTask(void*) {
+  VL53L5CX_ResultsData frame;
+  for (;;) {
+    if (tof.isDataReady() && tof.getRangingData(&frame)) {
+      uint8_t valid = 0;
+      int16_t minimum = -1;
+      for (uint8_t i = 0; i < 64; i++) {
+        const uint8_t status = frame.target_status[i];
+        const int16_t mm = frame.distance_mm[i];
+        if ((status == 5 || status == 6 || status == 9) && mm > 0) {
+          valid++;
+          if (minimum < 0 || mm < minimum) minimum = mm;
+        }
+      }
+      portENTER_CRITICAL(&tofMux);
+      tofFrameMs = millis();
+      tofValidZones = valid;
+      tofMinMm = minimum;
+      portEXIT_CRITICAL(&tofMux);
     }
+    vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
 
-static void classifySonar(float rawCm, uint32_t pulseUs, uint8_t /*pre*/, uint8_t post) {
-  if (!USE_SONAR) {
-    strncpy(sonarStatus, "disabled", sizeof(sonarStatus));
+static void setupTof() {
+  // Called after setupPins() has stopped all motors. SparkFun begin() uploads
+  // firmware and blocks for seconds; never retry it from the control loop.
+  Wire.begin(TOF_SDA, TOF_SCL);
+  Wire.setClock(400000);
+  Wire.setTimeOut(20);
+  Wire.beginTransmission(TOF_ADDRESS);
+  if (Wire.endTransmission() != 0 || !tof.begin(TOF_ADDRESS, Wire) ||
+      !tof.setResolution(8 * 8) || !tof.setRangingFrequency(10) ||
+      !tof.startRanging()) {
+    tofUnavailable = true;
+    Serial.println("[TOF] unavailable: initialization failed");
     return;
   }
-
-  if (pulseUs == 0) {
-    if (post == 1) strncpy(sonarStatus, "no_echo_but_pin_high", sizeof(sonarStatus));
-    else           strncpy(sonarStatus, "no_echo_timeout", sizeof(sonarStatus));
-    return;
-  }
-
-  if (rawCm > 0 && rawCm < MIN_VALID_CM) {
-    strncpy(sonarStatus, "too_close_or_weird_target", sizeof(sonarStatus));
-    return;
-  }
-
-  strncpy(sonarStatus, "ok", sizeof(sonarStatus));
-}
-
-static void sonarProcessResult(uint32_t pulseUs, uint8_t pre, uint8_t post) {
-  lastPulseUs = pulseUs;
-
-  float raw = -1.0f;
-  if (pulseUs > 0) raw = (float)pulseUs / 58.0f;
-  lastRawCm = raw;
-
-  classifySonar(raw, pulseUs, pre, post);
-
-  uint32_t nowMs = millis();
-  const bool valid = (raw > 0 && raw >= MIN_VALID_CM);
-
-  if (valid) {
-    if (lastDistanceCm > 0) lastDistanceCm = 0.7f * lastDistanceCm + 0.3f * raw;
-    else lastDistanceCm = raw;
-
-    sonarLastGoodMs = nowMs;
-    sonarConsecMisses = 0;
-
-    if (lastDistanceCm > 0 && lastDistanceCm < STOP_CM) {
-      if (sonarConsecCloseHits < 255) sonarConsecCloseHits++;
-    } else {
-      sonarConsecCloseHits = 0;
-    }
-  } else {
-    if (sonarConsecMisses < 255) sonarConsecMisses++;
-    sonarConsecCloseHits = 0;
+  tofStartedMs = millis();
+  if (xTaskCreatePinnedToCore(tofTask, "tof", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+    tofUnavailable = true;
+    Serial.println("[TOF] unavailable: task creation failed");
   }
 }
 
-static void sonarKickIfNeeded(bool forwardIntent) {
-  if (!USE_SONAR) return;
-  if (!forwardIntent) return;
+static void tofSnapshot(const char*& state, uint32_t& ageMs,
+                        uint8_t& validZones, int16_t& minMm) {
+  uint32_t frameMs;
+  portENTER_CRITICAL(&tofMux);
+  frameMs = tofFrameMs;
+  validZones = tofValidZones;
+  minMm = tofMinMm;
+  portEXIT_CRITICAL(&tofMux);
 
-  uint32_t nowMs = millis();
-  if (nowMs - lastSonarMs < SONAR_PERIOD_MS) return;
-  lastSonarMs = nowMs;
-
-  if (sonarInFlight) return;
-
-  sonarInFlight   = true;
-  sonarPulseReady = false;
-  sonarAwaitFall  = false;
-
-  sonarPreLevel   = fastReadEcho();
-  sonarPostLevel  = sonarPreLevel;
-
-  uint32_t nowUs  = micros();
-  sonarDeadlineUs = nowUs + SONAR_TIMEOUT_US;
-
-  digitalWrite(SONAR_TRIG, LOW);
-  delayMicroseconds(2);
-  digitalWrite(SONAR_TRIG, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(SONAR_TRIG, LOW);
-}
-
-static void sonarPoll() {
-  if (!USE_SONAR) return;
-  if (!sonarInFlight) return;
-
-  if (sonarPulseReady) {
-    uint32_t pulse;
-
-    noInterrupts();
-    pulse = sonarPulseWidthUs;
-    sonarPulseReady = false;
-    interrupts();
-
-    uint8_t pre  = sonarPreLevel;
-    uint8_t post = fastReadEcho();
-    sonarPostLevel = post;
-
-    sonarInFlight = false;
-    sonarProcessResult(pulse, pre, post);
-    return;
-  }
-
-  uint32_t nowUs = micros();
-  if ((int32_t)(nowUs - (uint32_t)sonarDeadlineUs) >= 0) {
-    uint8_t pre  = sonarPreLevel;
-    uint8_t post = fastReadEcho();
-    sonarPostLevel = post;
-
-    sonarInFlight = false;
-    sonarProcessResult(0, pre, post);
+  ageMs = frameMs ? millis() - frameMs : UINT32_MAX;
+  if (tofUnavailable) state = "UNAVAILABLE";
+  else if (frameMs) state = ageMs <= TOF_STALE_MS ? "READY" : "STALE";
+  else state = millis() - tofStartedMs <= TOF_STALE_MS ? "BOOTING" : "STALE";
+  if (tofUnavailable || !frameMs || ageMs > TOF_STALE_MS) {
+    validZones = 0;
+    minMm = -1;
   }
 }
 
-static bool sonarBrakeActive(bool forwardIntent) {
-  if (!USE_SONAR) return false;
-  if (!forwardIntent) return false;
-
-  const uint32_t nowMs = millis();
-  if (nowMs < SONAR_STARTUP_GRACE_MS) return false;
-
-  const uint32_t goodAgeMs = (sonarLastGoodMs > 0) ? (nowMs - sonarLastGoodMs) : 999999;
-
-  const bool closeConfirmed =
-      (lastDistanceCm > 0 && lastDistanceCm < STOP_CM && sonarConsecCloseHits >= SONAR_CLOSE_CONFIRM);
-
-  const bool blind =
-      (goodAgeMs > SONAR_STALE_MS && sonarConsecMisses >= SONAR_MISS_LIMIT);
-
-  return closeConfirmed || blind;
-}
-
-static void forceSonarSampleNow(uint32_t waitUsMax) {
-  if (!USE_SONAR) return;
-  if (sonarInFlight) return;
-
-  sonarInFlight   = true;
-  sonarPulseReady = false;
-  sonarAwaitFall  = false;
-
-  sonarPreLevel   = fastReadEcho();
-  sonarPostLevel  = sonarPreLevel;
-
-  uint32_t startUs = micros();
-  uint32_t maxWait = (waitUsMax < SONAR_TIMEOUT_US) ? waitUsMax : SONAR_TIMEOUT_US;
-  sonarDeadlineUs  = startUs + maxWait;
-
-  digitalWrite(SONAR_TRIG, LOW);
-  delayMicroseconds(2);
-  digitalWrite(SONAR_TRIG, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(SONAR_TRIG, LOW);
-
-  while (sonarInFlight) {
-    sonarPoll();
-    if (!sonarInFlight) break;
-    if ((uint32_t)(micros() - startUs) >= waitUsMax) break;
-    delayMicroseconds(200);
-    yield();
-  }
+static void tofLogMaybe() {
+  const uint32_t now = millis();
+  if (now - lastTofDiagMs < TOF_DIAG_PERIOD_MS) return;
+  lastTofDiagMs = now;
+  const char* state;
+  uint32_t ageMs;
+  uint8_t validZones;
+  int16_t minMm;
+  tofSnapshot(state, ageMs, validZones, minMm);
+  if (ageMs == UINT32_MAX)
+    Serial.printf("[TOF] %s age=none valid=%u/64 min=%d mm\n", state, validZones, minMm);
+  else
+    Serial.printf("[TOF] %s age=%lu ms valid=%u/64 min=%d mm\n",
+                  state, (unsigned long)ageMs, validZones, minMm);
 }
 
 // ===================== UART =====================
@@ -777,24 +655,15 @@ static void uartSendStatMaybe(bool brakeActive) {
   lastBrakeSent  = brakeActive;
   lastFaultSent  = stallFault;
 
-  float cm = lastDistanceCm;
-  if (!(cm > 0.0f)) cm = -1.0f;
-
-  // Extended but still positional. First 3 fields match the old parser:
+  // Keep the existing positional UART protocol, including the disabled
+  // sonar fields. ToF diagnostics use USB serial and HTTP only.
+  // First 3 fields match the old parser:
   //   STAT,<brake>,<cm>
   // Extras are optional for richer debugging:
   //   STAT,<brake>,<cm>,<status>,<miss>,<close>,fault=<STALL|NONE>
-  const char* st = sonarStatus;
-  uint32_t miss  = (uint32_t)sonarConsecMisses;
-  uint32_t close = (uint32_t)sonarConsecCloseHits;
-
   char line[96];
-  snprintf(line, sizeof(line), "STAT,%d,%.1f,%s,%lu,%lu,fault=%s",
+  snprintf(line, sizeof(line), "STAT,%d,-1.0,disabled,0,0,fault=%s",
            brakeActive ? 1 : 0,
-           (double)cm,
-           st ? st : "na",
-           (unsigned long)miss,
-           (unsigned long)close,
            stallFault ? "STALL" : "NONE");
 
   uartWriteLine(line);
@@ -1021,14 +890,6 @@ static void setupPins() {
   attachInterrupt(digitalPinToInterrupt(ENCODER_LEFT_A), leftEncoderIsr, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENCODER_RIGHT_A), rightEncoderIsr, CHANGE);
 
-  if (USE_SONAR) {
-    pinMode(SONAR_TRIG, OUTPUT);
-    digitalWrite(SONAR_TRIG, LOW);
-    delay(50);
-    pinMode(SONAR_ECHO, INPUT);
-    attachInterrupt(digitalPinToInterrupt(SONAR_ECHO), sonarEchoIsr, CHANGE);
-    strncpy(sonarStatus, "armed", sizeof(sonarStatus));
-  }
 }
 
 static void setupAP() {
@@ -1084,73 +945,21 @@ static void setupWeb() {
     sendTrimJson();
   });
 
-  server.on("/sonartest", []() {
+  server.on("/tof", []() {
+    const char* state;
+    uint32_t ageMs;
+    uint8_t validZones;
+    int16_t minMm;
+    tofSnapshot(state, ageMs, validZones, minMm);
     String j;
-    j.reserve(980);
-
-    uint32_t now = millis();
-    uint32_t ageTrig = (USE_SONAR && lastSonarMs > 0) ? (now - lastSonarMs) : 999999;
-    uint32_t goodAge = (USE_SONAR && sonarLastGoodMs > 0) ? (now - sonarLastGoodMs) : 999999;
-
-    float turnCmd = clampf(targetTurn + turnTrim, -1.0f, 1.0f);
-    float leftTarget  = clampf(targetThrottle + turnCmd, -1.0f, 1.0f);
-    float rightTarget = clampf(targetThrottle - turnCmd, -1.0f, 1.0f);
-    bool forwardIntent = (leftTarget > 0.05f) || (rightTarget > 0.05f);
-    bool brake = sonarBrakeActive(forwardIntent);
-
-    j += "{";
-    j += "\"enabled\":"; j += (USE_SONAR ? "true" : "false"); j += ",";
-    j += "\"status\":\""; j += sonarStatus; j += "\",";
-    j += "\"rawCm\":";    j += (lastRawCm > 0 ? String(lastRawCm, 1) : String(-1)); j += ",";
-    j += "\"cm\":";       j += (lastDistanceCm > 0 ? String(lastDistanceCm, 1) : String(-1)); j += ",";
-    j += "\"pulseUs\":";  j += String((unsigned long)lastPulseUs); j += ",";
-    j += "\"consecMisses\":"; j += String(sonarConsecMisses); j += ",";
-    j += "\"closeHits\":"; j += String(sonarConsecCloseHits); j += ",";
-    j += "\"ageSinceTrigMs\":"; j += String((unsigned long)ageTrig); j += ",";
-    j += "\"ageSinceGoodMs\":"; j += String((unsigned long)goodAge); j += ",";
-    j += "\"inflight\":"; j += (sonarInFlight ? "true" : "false"); j += ",";
-    j += "\"preLevel\":"; j += String(sonarPreLevel); j += ",";
-    j += "\"postLevel\":"; j += String(sonarPostLevel); j += ",";
-    j += "\"brake\":";    j += (brake ? "true" : "false"); j += ",";
-
-    j += "\"trim\":{";
-    j += "\"leftGain\":"; j += String(leftGain, 3); j += ",";
-    j += "\"rightGain\":"; j += String(rightGain, 3); j += ",";
-    j += "\"turnTrim\":"; j += String(turnTrim, 3);
-    j += "},";
-
-    j += "\"cmd\":{";
-    j += "\"t\":"; j += String(targetThrottle, 2); j += ",";
-    j += "\"r\":"; j += String(targetTurn, 2); j += ",";
-    j += "\"src\":\""; j += srcToStr(lastCmdSrc); j += "\"";
-    j += "},";
-
-    j += "\"applied\":{";
-    j += "\"leftApplied\":";  j += String(leftApplied, 2); j += ",";
-    j += "\"rightApplied\":"; j += String(rightApplied, 2);
-    j += "}";
-
-    j += "}";
-    server.send(200, "application/json", j);
-  });
-
-  server.on("/sonaronce", []() {
-    if (!USE_SONAR) { server.send(200, "application/json", "{\"enabled\":false}"); return; }
-    if (!sonarInFlight) forceSonarSampleNow(SONAR_TIMEOUT_US);
-
-    String j;
-    j.reserve(560);
-    j += "{";
-    j += "\"enabled\":true,";
-    j += "\"inflight\":"; j += (sonarInFlight ? "true" : "false"); j += ",";
-    j += "\"status\":\""; j += sonarStatus; j += "\",";
-    j += "\"preLevel\":"; j += String(sonarPreLevel); j += ",";
-    j += "\"postLevel\":"; j += String(sonarPostLevel); j += ",";
-    j += "\"pulseUs\":"; j += String((unsigned long)lastPulseUs); j += ",";
-    j += "\"rawCm\":";   j += (lastRawCm > 0 ? String(lastRawCm, 1) : String(-1)); j += ",";
-    j += "\"cm\":";      j += (lastDistanceCm > 0 ? String(lastDistanceCm, 1) : String(-1)); j += ",";
-    j += "\"consecMisses\":"; j += String(sonarConsecMisses); j += ",";
-    j += "\"closeHits\":"; j += String(sonarConsecCloseHits);
+    j.reserve(120);
+    j += "{\"state\":\""; j += state; j += "\",";
+    j += "\"ageMs\":";
+    if (ageMs == UINT32_MAX) j += "null";
+    else j += String((unsigned long)ageMs);
+    j += ",";
+    j += "\"validZones\":"; j += String(validZones); j += ",";
+    j += "\"minMm\":"; j += String(minMm);
     j += "}";
     server.send(200, "application/json", j);
   });
@@ -1302,9 +1111,6 @@ static void setupWeb() {
 
 // ===================== DRIVE LOOP =====================
 static void updateDrive(bool encoderSampled) {
-  // keep sonar state machine moving
-  sonarPoll();
-
   // failsafe
   const uint32_t now = millis();
   if ((recoveryState == RecoveryState::BACKUP || recoveryState == RecoveryState::TURN) &&
@@ -1339,18 +1145,11 @@ static void updateDrive(bool encoderSampled) {
     if (updateRecovery(now, encoderSampled, leftTarget, rightTarget)) return;
     uartSendStatMaybe(false);
   } else {
-    // Normal arcade mix and optional sonar brake.
+    // Normal arcade mix. ToF readings are diagnostic only.
     const float turnCmd = clampf(targetTurn + turnTrim, -1.0f, 1.0f);
     leftTarget  = clampf(targetThrottle + turnCmd, -1.0f, 1.0f);
     rightTarget = clampf(targetThrottle - turnCmd, -1.0f, 1.0f);
-    const bool forwardIntent = (leftTarget > 0.05f) || (rightTarget > 0.05f);
-    sonarKickIfNeeded(forwardIntent);
-    const bool brake = sonarBrakeActive(forwardIntent);
-    uartSendStatMaybe(brake);
-    if (brake) {
-      if (leftTarget > 0) leftTarget = 0;
-      if (rightTarget > 0) rightTarget = 0;
-    }
+    uartSendStatMaybe(false);
   }
 
   if (CLOSED_LOOP_ENABLED) {
@@ -1403,12 +1202,13 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println();
-  Serial.println("cosmo_v2 starting (WiFi AP + motors + sonar(non-blocking) + UART + OTA)...");
+  Serial.println("cosmo_v5 starting (WiFi AP + motors + ToF diagnostics + UART + OTA)...");
 
   loadTrimFromPrefs();
   Serial.printf("[TRIM] leftGain=%.3f rightGain=%.3f turnTrim=%.3f\n", leftGain, rightGain, turnTrim);
 
   setupPins();
+  setupTof();
   setupUart();
   setupAP();
   setupWeb();
@@ -1428,5 +1228,6 @@ void loop() {
   }
 
   updateDrive(encoderSampled);
+  tofLogMaybe();
   delay(1);
 }
