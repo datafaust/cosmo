@@ -145,6 +145,7 @@ static const uint32_t SONAR_STARTUP_GRACE_MS   = 1200; // grace at boot
 static const uint32_t UART_STAT_PERIOD_MS = 200; // 5 Hz
 static uint32_t lastUartStatMs = 0;
 static bool lastBrakeSent = false;
+static bool lastFaultSent = false;
 
 
 // ---------------- Web server ----------------
@@ -766,13 +767,15 @@ static void uartSendStatMaybe(bool brakeActive) {
   if (!USE_UART) return;
 
   const uint32_t now = millis();
+  const bool stallFault = recoveryState == RecoveryState::FAULT;
   const bool timeOk  = (now - lastUartStatMs) >= UART_STAT_PERIOD_MS;
-  const bool changed = (brakeActive != lastBrakeSent);
+  const bool changed = (brakeActive != lastBrakeSent) || (stallFault != lastFaultSent);
 
   if (!timeOk && !changed) return;
 
   lastUartStatMs = now;
   lastBrakeSent  = brakeActive;
+  lastFaultSent  = stallFault;
 
   float cm = lastDistanceCm;
   if (!(cm > 0.0f)) cm = -1.0f;
@@ -780,18 +783,19 @@ static void uartSendStatMaybe(bool brakeActive) {
   // Extended but still positional. First 3 fields match the old parser:
   //   STAT,<brake>,<cm>
   // Extras are optional for richer debugging:
-  //   STAT,<brake>,<cm>,<status>,<miss>,<close>
+  //   STAT,<brake>,<cm>,<status>,<miss>,<close>,fault=<STALL|NONE>
   const char* st = sonarStatus;
   uint32_t miss  = (uint32_t)sonarConsecMisses;
   uint32_t close = (uint32_t)sonarConsecCloseHits;
 
   char line[96];
-  snprintf(line, sizeof(line), "STAT,%d,%.1f,%s,%lu,%lu",
+  snprintf(line, sizeof(line), "STAT,%d,%.1f,%s,%lu,%lu,fault=%s",
            brakeActive ? 1 : 0,
            (double)cm,
            st ? st : "na",
            (unsigned long)miss,
-           (unsigned long)close);
+           (unsigned long)close,
+           stallFault ? "STALL" : "NONE");
 
   uartWriteLine(line);
 }
