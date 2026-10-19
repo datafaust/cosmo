@@ -210,6 +210,30 @@ From the `cosmo-vision/` directory (the one containing `cosmo_vision/`):
 python -m cosmo_vision.main
 ```
 
+### Archived camera navigation prototype with optional ToF
+
+The prototype keeps its camera floor and edge decisions. With `--tof-enable`,
+it reads full 8×8 VL53L5CX frames over the existing ESP32 UART connection.
+Forward motion stops on a candidate obstacle or when frames are unavailable,
+stale, or invalid. Only a confirmed obstacle can trigger the short escape
+sequence; missing data does not trigger reverse. This Pi check is not an
+independent hardware collision safeguard. The feature is disabled by default.
+
+```bash
+python archive/navigation/navigation_prototype.py --uart-enable --tof-enable \
+  --escape-enable --csv nav_logs/tof_frames.csv --csv-mode overwrite
+```
+
+`--tof-max-mm` (350) limits the detection range. `--tof-floor-margin-mm` (80)
+requires a central zone to be closer than the same row's side floor estimate;
+`--tof-bottom-margin-mm` (40) does the same for row 8, where a short obstacle
+may appear. `--tof-min-zones` (2) sets the connected cluster size,
+`--tof-confirm-frames` (2) sets consecutive distinct frames for escape,
+and `--tof-stale-ms` (500) sets the maximum Pi-side frame age.
+`--tof-escape-cooldown-ms` (900) limits repeat escapes. Distances are in mm and
+times in ms. These defaults are conservative starting points, not calibrated
+floor distances; validate them on the robot before relying on ToF navigation.
+
 ---
 
 ## Notes and current behavior

@@ -47,7 +47,7 @@ def test_preview_only_does_not_open_uart(monkeypatch):
     assert nav.start_uart_threads(
         SimpleNamespace(uart_enable=False),
         nav.LatestCmd(),
-        nav.LatestSonar(),
+        nav.LatestTof(),
         threading.Event(),
     ) == (None, None, None)
 
@@ -82,7 +82,7 @@ def test_uart_sender_sends_stop_on_shutdown(monkeypatch):
         cmd_stale_ms=400,
     )
     serial, rx_thread, send_thread = nav.start_uart_threads(
-        args, latest, nav.LatestSonar(), stop
+        args, latest, nav.LatestTof(), stop
     )
     send_thread.join(timeout=1)
     rx_thread.join(timeout=1)

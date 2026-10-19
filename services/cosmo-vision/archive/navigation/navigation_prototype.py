@@ -5,7 +5,7 @@ navigation_prototype.py (v2.2)
 MJPEG -> decision -> overlay -> HTTP stream
 + CSV log on decision frames
 + Optional UART DRV keepalive to ESP32, with a stale-command STOP
-+ Optional UART STAT parsing (v5 emits STAT, but sonar braking is disabled)
++ Optional UART ToF grid reception and forward obstacle gate
 
 Endpoints:
   - /             simple HTML page
@@ -28,6 +28,7 @@ import numpy as np
 
 from nav_decision_v2 import NavDecisionV2, NavHold
 from nav_controller_v1 import NavControllerV1
+from tof_obstacle import LatestTof, TofObstacle
 
 JPEG_SOI = b"\xff\xd8"
 JPEG_EOI = b"\xff\xd9"
@@ -44,9 +45,9 @@ class LatestFrame:
         self._seq = 0
         self._last_metrics = None
         self._last_ctrl = None
-        self._last_sonar = None
+        self._last_tof = None
 
-    def set(self, jpeg_bytes, metrics=None, ctrl=None, sonar=None):
+    def set(self, jpeg_bytes, metrics=None, ctrl=None, tof=None):
         with self._lock:
             self._jpeg = jpeg_bytes
             self._seq += 1
@@ -54,12 +55,12 @@ class LatestFrame:
                 self._last_metrics = metrics
             if ctrl is not None:
                 self._last_ctrl = ctrl
-            if sonar is not None:
-                self._last_sonar = sonar
+            if tof is not None:
+                self._last_tof = tof
 
     def get(self):
         with self._lock:
-            return self._jpeg, self._seq, self._last_metrics, self._last_ctrl, self._last_sonar
+            return self._jpeg, self._seq, self._last_metrics, self._last_ctrl, self._last_tof
 
 
 class LatestCmd:
@@ -87,57 +88,6 @@ def uart_command(latest_cmd, stale_ms):
     return f"DRV,{t:.2f},{r:.2f}\n".encode("ascii")
 
 
-class LatestSonar:
-    """
-    Updated by UART telemetry lines from ESP32.
-
-    Supported formats:
-      1) Old/simple:
-         STAT,<brake_int>,<cm_float>
-      2) Extended positional (recommended):
-         STAT,<brake_int>,<cm_float>,<status>,<miss_int>,<close_int>
-      3) Key=val (optional future):
-         STAT,brake=1,cm=18.2,status=ok,miss=0,close=2
-    """
-    def __init__(self):
-        self._lock = threading.Lock()
-        self.brake = False
-        self.cm = None
-        self.status = None
-        self.miss = None
-        self.close = None
-        self.ts = 0.0  # monotonic timestamp of last update
-
-    def update(self, brake, cm, status=None, miss=None, close=None):
-        with self._lock:
-            self.brake = bool(brake)
-            self.cm = None if cm is None else float(cm)
-            self.status = None if status in (None, "") else str(status)
-            self.miss = None if miss is None else int(miss)
-            self.close = None if close is None else int(close)
-            self.ts = time.monotonic()
-
-    def snapshot(self):
-        with self._lock:
-            ts = self.ts
-            brake = bool(self.brake)
-            cm = self.cm
-            status = self.status
-            miss = self.miss
-            close = self.close
-
-        age_s = (time.monotonic() - ts) if ts else 9999.0
-        return {
-            "brake": brake,
-            "cm": cm,
-            "status": status,
-            "miss": miss,
-            "close": close,
-            "age_s": float(age_s),
-        }
-
-
-
 def build_rpicam_cmd(args):
     return [
         "rpicam-vid",
@@ -160,12 +110,15 @@ def ensure_csv(csv_path, mode, fieldnames):
         f.flush()
         return f, w
 
+    with open(csv_path, newline="") as existing:
+        if next(csv.reader(existing), []) != fieldnames:
+            raise ValueError("CSV header differs; use --csv-mode overwrite or a new --csv path")
     f = open(csv_path, "a", newline="")
     w = csv.DictWriter(f, fieldnames=fieldnames)
     return f, w
 
 
-def draw_overlay(frame, metrics, ctrl_info, sonar_info, jpeg_quality):
+def draw_overlay(frame, metrics, ctrl_info, tof_info, jpeg_quality):
     h, w = frame.shape[:2]
 
     if metrics:
@@ -210,29 +163,15 @@ def draw_overlay(frame, metrics, ctrl_info, sonar_info, jpeg_quality):
     cmd_t = ctrl_info["cmd_t"] if ctrl_info else 0.0
     cmd_r = ctrl_info["cmd_r"] if ctrl_info else 0.0
 
-    s_brake = False
-    s_cm = None
-    if isinstance(sonar_info, dict):
-        s_brake = bool(sonar_info.get("brake", False))
-        s_cm = sonar_info.get("cm", None)
-
-    s_status = sonar_info.get("status", None) if isinstance(sonar_info, dict) else None
-    s_miss = sonar_info.get("miss", None) if isinstance(sonar_info, dict) else None
-    s_close = sonar_info.get("close", None) if isinstance(sonar_info, dict) else None
-    s_age_ms = int(float(sonar_info.get("age_s", 9999.0)) * 1000) if isinstance(sonar_info, dict) else None
-
-    sonar_txt = f"SONAR brake:{1 if s_brake else 0}"
-    if s_cm is not None:
-        sonar_txt += f" cm:{s_cm:.1f}"
-    if s_status:
-        sonar_txt += f" st:{s_status}"
-    if s_miss is not None:
-        sonar_txt += f" miss:{int(s_miss)}"
-    if s_close is not None:
-        sonar_txt += f" close:{int(s_close)}"
-    if s_age_ms is not None:
-        sonar_txt += f" age:{s_age_ms}ms"
-
+    tof_info = tof_info or {}
+    age = tof_info.get("age_ms")
+    tof_txt = (f"TOF {tof_info.get('state', 'disabled')} "
+               f"age:{int(age) if age is not None else '-'}ms "
+               f"obstacle:{int(bool(tof_info.get('obstacle')))} "
+               f"candidate:{int(bool(tof_info.get('candidate')))} "
+               f"near:{tof_info.get('nearest_mm') or '-'}mm "
+               f"corridor:{tof_info.get('corridor_mm') or '-'}mm "
+               f"floor:{tof_info.get('floor_mm') or '-'}mm")
 
     if metrics:
         line1 = (
@@ -252,13 +191,13 @@ def draw_overlay(frame, metrics, ctrl_info, sonar_info, jpeg_quality):
             f"EDGE   L:{metrics['edge_L']:.3f} C:{metrics['edge_C']:.3f} R:{metrics['edge_R']:.3f} "
             f"all:{metrics['edge_all']:.3f} (k={metrics['k_edge']:.2f})"
         )
-        line5 = sonar_txt
+        line5 = tof_txt
     else:
         line1 = f"MODE:{mode} cmd t={cmd_t:+.2f} r={cmd_r:+.2f} ({reason})"
         line2 = "waiting for first decision..."
         line3 = ""
         line4 = ""
-        line5 = sonar_txt
+        line5 = tof_txt
 
     cv2.putText(frame, line1, (10, y_text), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
     cv2.putText(frame, line2, (10, y_text + 18), font, scale, (0, 0, 0), thick, cv2.LINE_AA)
@@ -273,7 +212,7 @@ def draw_overlay(frame, metrics, ctrl_info, sonar_info, jpeg_quality):
     return out.tobytes() if ok else None
 
 
-def start_uart_threads(args, latest_cmd, latest_sonar, stop):
+def start_uart_threads(args, latest_cmd, latest_tof, stop):
     if not args.uart_enable:
         return None, None, None
 
@@ -281,115 +220,28 @@ def start_uart_threads(args, latest_cmd, latest_sonar, stop):
     ser = serial.Serial(args.uart_port, args.uart_baud, timeout=0.05, write_timeout=0.2)
 
     def rx_loop():
-        """
-        Read from ESP32. It may include:
-          - OK/ERR acks
-          - READY
-          - STAT,<brake>,<cm>  (NEW)
-        We only act on STAT lines; everything else is ignored.
-        """
         buf = bytearray()
         while not stop.is_set():
             try:
                 chunk = ser.read(256)
             except Exception:
                 break
-
             if chunk:
                 buf.extend(chunk)
                 if len(buf) > 8192:
-                    buf = buf[-2048:]
-
-                while True:
-                    nl = buf.find(b"\n")
-                    if nl == -1:
-                        break
-                    line = bytes(buf[:nl + 1])
-                    del buf[:nl + 1]
-
+                    buf.clear()
+                    latest_tof.mark_invalid()
+                while b"\n" in buf:
+                    line, _, remainder = buf.partition(b"\n")
+                    buf = bytearray(remainder)
+                    if not line.startswith(b"TOF,"):
+                        continue
                     try:
-                        s = line.decode("ascii", errors="ignore").strip()
-                    except Exception:
+                        latest_tof.update_line(line.decode("ascii"))
+                    except UnicodeError:
+                        latest_tof.mark_invalid()
+                    except ValueError:
                         continue
-                    if not s:
-                        continue
-
-                    # Expect: STAT,<brake_int>,<cm_float>
-                    if s.startswith("STAT"):
-                        parts = [p.strip() for p in s.split(",") if p.strip() != ""]
-                        if len(parts) < 2:
-                            continue
-
-                        # Format 3: key=val
-                        if "=" in parts[1]:
-                            kv = {}
-                            for p in parts[1:]:
-                                if "=" in p:
-                                    k, v = p.split("=", 1)
-                                    kv[k.strip()] = v.strip()
-
-                            try:
-                                brake = bool(int(kv.get("brake", "0")))
-                            except Exception:
-                                brake = False
-
-                            cm = None
-                            try:
-                                if "cm" in kv:
-                                    cm = float(kv["cm"])
-                            except Exception:
-                                cm = None
-
-                            status = kv.get("status", None)
-
-                            miss = None
-                            close = None
-                            try:
-                                if "miss" in kv:
-                                    miss = int(kv["miss"])
-                            except Exception:
-                                miss = None
-                            try:
-                                if "close" in kv:
-                                    close = int(kv["close"])
-                            except Exception:
-                                close = None
-
-                            latest_sonar.update(brake=brake, cm=cm, status=status, miss=miss, close=close)
-                            continue
-
-                        # Format 1/2: positional
-                        try:
-                            brake = bool(int(parts[1]))
-                        except Exception:
-                            continue
-
-                        cm = None
-                        try:
-                            if len(parts) >= 3:
-                                cm = float(parts[2])
-                        except Exception:
-                            cm = None
-
-                        status = parts[3] if len(parts) >= 4 else None
-
-                        miss = None
-                        close = None
-                        try:
-                            if len(parts) >= 5:
-                                miss = int(parts[4])
-                        except Exception:
-                            miss = None
-                        try:
-                            if len(parts) >= 6:
-                                close = int(parts[5])
-                        except Exception:
-                            close = None
-
-                        latest_sonar.update(brake=brake, cm=cm, status=status, miss=miss, close=close)
-
-
-
             time.sleep(0.005)
 
     def send_loop():
@@ -417,7 +269,7 @@ def start_uart_threads(args, latest_cmd, latest_sonar, stop):
     return ser, t_rx, t_send
 
 
-def start_rpicam_and_reader(cmd, latest, latest_cmd, latest_sonar, stop, args, decider, controller, csv_writer, csv_file):
+def start_rpicam_and_reader(cmd, latest, latest_cmd, latest_tof, detector, stop, args, decider, controller, csv_writer, csv_file):
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -459,10 +311,11 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, latest_sonar, stop, args, d
 
                 arr = np.frombuffer(jpeg, dtype=np.uint8)
                 frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                sonar_info = latest_sonar.snapshot()
+                tof_info = (detector.evaluate(latest_tof.snapshot()) if args.tof_enable
+                            else {"state": "disabled", "age_ms": None, "obstacle": False})
 
                 if frame is None:
-                    latest.set(jpeg, last_metrics, last_ctrl, sonar=sonar_info)
+                    latest.set(jpeg, last_metrics, last_ctrl, tof=tof_info)
                     continue
 
                 new_metrics = None
@@ -471,7 +324,7 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, latest_sonar, stop, args, d
                     last_metrics = new_metrics
 
                 # controller runs every frame using latest metrics (escape timing)
-                t_cmd, r_cmd, ctrl_info = controller.update(last_metrics, sonar=sonar_info)
+                t_cmd, r_cmd, ctrl_info = controller.update(last_metrics, tof=tof_info)
                 latest_cmd.set(t_cmd, r_cmd)
                 last_ctrl = ctrl_info
 
@@ -487,16 +340,16 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, latest_sonar, stop, args, d
                     row["blocked_streak"] = ctrl_info["blocked_streak"]
                     row["escape_dir"] = ctrl_info["escape_dir"]
 
-                    # NEW sonar fields
-                    row["sonar_brake"] = int(bool(sonar_info.get("brake", False)))
-                    row["sonar_cm"] = "" if sonar_info.get("cm", None) is None else float(sonar_info["cm"])
-                    row["sonar_age_ms"] = int(float(sonar_info.get("age_s", 9999.0)) * 1000)
+                    for key in ("state", "age_ms", "obstacle", "candidate",
+                                "nearest_mm", "corridor_mm", "floor_mm", "cluster_zones"):
+                        value = tof_info.get(key)
+                        row["tof_" + key] = "" if value is None else value
 
                     csv_writer.writerow(row)
                     csv_file.flush()
 
-                out_jpeg = draw_overlay(frame, last_metrics, last_ctrl, sonar_info, jpeg_quality=args.jpeg_quality)
-                latest.set(out_jpeg if out_jpeg else jpeg, last_metrics, last_ctrl, sonar=sonar_info)
+                out_jpeg = draw_overlay(frame, last_metrics, last_ctrl, tof_info, jpeg_quality=args.jpeg_quality)
+                latest.set(out_jpeg if out_jpeg else jpeg, last_metrics, last_ctrl, tof=tof_info)
 
         stop.set()
 
@@ -636,7 +489,7 @@ def main():
     ap.add_argument("--forward-open-min", type=float, default=0.20)
     ap.add_argument("--blocked-streak-n", type=int, default=3)
 
-    # Escape (vision + optional sonar)
+    # Escape (vision + optional ToF)
     ap.add_argument("--escape-enable", action="store_true")
     ap.add_argument("--escape-back-t", type=float, default=-0.16)
     ap.add_argument("--escape-back-s", type=float, default=0.35)
@@ -644,12 +497,16 @@ def main():
     ap.add_argument("--escape-turn-s", type=float, default=0.45)
     ap.add_argument("--escape-turn-dir", default="auto", choices=["auto", "left", "right"])
 
-    # NEW: escape trigger based on sonar braking telemetry
-    ap.add_argument("--sonar-escape-enable", action="store_true",
-                    help="Trigger escape when ESP32 reports sonar braking while we request forward.")
-    ap.add_argument("--sonar-escape-debounce-ms", type=int, default=250)
-    ap.add_argument("--sonar-escape-cooldown-ms", type=int, default=900)
-    ap.add_argument("--sonar-escape-stale-ms", type=int, default=700)
+    # ToF is opt-in while thresholds are validated on the robot.
+    ap.add_argument("--tof-enable", action="store_true",
+                    help="Gate forward motion on fresh UART ToF frames")
+    ap.add_argument("--tof-max-mm", type=int, default=350)
+    ap.add_argument("--tof-floor-margin-mm", type=int, default=80)
+    ap.add_argument("--tof-bottom-margin-mm", type=int, default=40)
+    ap.add_argument("--tof-min-zones", type=int, default=2)
+    ap.add_argument("--tof-confirm-frames", type=int, default=2)
+    ap.add_argument("--tof-stale-ms", type=int, default=500)
+    ap.add_argument("--tof-escape-cooldown-ms", type=int, default=900)
 
     ap.add_argument("--run-seconds", type=float, default=0.0,
                     help="If >0, exit after this many seconds (0 = run until Ctrl+C)")
@@ -657,11 +514,22 @@ def main():
     args = ap.parse_args()
     if args.cmd_stale_ms <= 0:
         ap.error("--cmd-stale-ms must be positive")
+    if args.tof_enable and not args.uart_enable:
+        ap.error("--tof-enable requires --uart-enable")
+    if (args.tof_max_mm <= 0 or args.tof_floor_margin_mm < 0
+            or args.tof_bottom_margin_mm < 0 or args.tof_min_zones < 2
+            or args.tof_confirm_frames < 1 or args.tof_stale_ms <= 0
+            or args.tof_escape_cooldown_ms < 0):
+        ap.error("invalid ToF threshold or timing option")
     deadline = (time.time() + args.run_seconds) if args.run_seconds and args.run_seconds > 0 else None
 
     latest = LatestFrame()
     latest_cmd = LatestCmd()
-    latest_sonar = LatestSonar()
+    latest_tof = LatestTof()
+    detector = TofObstacle(
+        max_mm=args.tof_max_mm, floor_margin_mm=args.tof_floor_margin_mm,
+        bottom_margin_mm=args.tof_bottom_margin_mm, min_zones=args.tof_min_zones,
+        confirm_frames=args.tof_confirm_frames, stale_ms=args.tof_stale_ms)
     stop = threading.Event()
 
     # CSV columns
@@ -682,8 +550,8 @@ def main():
         # controller outputs
         "cmd_t", "cmd_r", "mode", "reason", "blocked_streak", "escape_dir",
 
-        # NEW sonar telemetry
-        "sonar_brake", "sonar_cm", "sonar_age_ms",
+        "tof_state", "tof_age_ms", "tof_obstacle", "tof_candidate",
+        "tof_nearest_mm", "tof_corridor_mm", "tof_floor_mm", "tof_cluster_zones",
     ]
     csv_file, csv_writer = ensure_csv(args.csv, args.csv_mode, fieldnames)
 
@@ -720,16 +588,14 @@ def main():
         escape_turn_s=args.escape_turn_s,
         escape_turn_dir=args.escape_turn_dir,
 
-        sonar_escape_enable=args.sonar_escape_enable,
-        sonar_debounce_ms=args.sonar_escape_debounce_ms,
-        sonar_cooldown_ms=args.sonar_escape_cooldown_ms,
-        sonar_stale_ms=args.sonar_escape_stale_ms,
+        tof_enable=args.tof_enable,
+        tof_escape_cooldown_ms=args.tof_escape_cooldown_ms,
     )
 
-    start_uart_threads(args, latest_cmd, latest_sonar, stop)
+    start_uart_threads(args, latest_cmd, latest_tof, stop)
 
     cmd = build_rpicam_cmd(args)
-    proc = start_rpicam_and_reader(cmd, latest, latest_cmd, latest_sonar, stop, args, decider, controller, csv_writer, csv_file)
+    proc = start_rpicam_and_reader(cmd, latest, latest_cmd, latest_tof, detector, stop, args, decider, controller, csv_writer, csv_file)
 
     def shutdown(*_ignored):
         stop.set()
@@ -747,8 +613,8 @@ def main():
         print("[nav] WARNING: motors may move. Keep it lifted or be ready to kill.")
     if args.escape_enable:
         print("[nav] Escape enabled: blocked => back + turn (short & gentle)")
-        if args.sonar_escape_enable:
-            print("[nav] Sonar escape enabled: brake while forward => back + turn")
+        if args.tof_enable:
+            print("[nav] ToF escape enabled: confirmed obstacle => back + turn")
 
     try:
         while not stop.is_set():
