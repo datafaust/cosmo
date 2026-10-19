@@ -3,12 +3,11 @@
 nav_controller_v1.py
 
 Phase 1 control policy:
-- ESP32 owns sonar braking (hard safety).
 - Pi uses vision metrics to decide:
   - forward creep (even if confidence is low)
   - turning only when confidence is decent
   - if *vision* says "blocked" for a short streak => escape: back + turn + resume
-  - if *sonar* indicates we are braking while trying to move forward => escape: back + turn + resume
+  - if ToF detects a persistent obstacle while trying to move forward => escape
 
 This intentionally keeps reverse short & gentle (no rear sensor).
 """
@@ -40,11 +39,8 @@ class NavControllerV1:
         escape_turn_s=0.45,
         escape_turn_dir="auto", # "auto" or "left"/"right"
 
-        # --- NEW: sonar-triggered escape (minimal) ---
-        sonar_escape_enable=False,
-        sonar_debounce_ms=250,   # how long sonar brake must persist while we request forward
-        sonar_cooldown_ms=900,   # after an escape, ignore sonar triggers briefly
-        sonar_stale_ms=700,      # ignore sonar telemetry older than this (UART hiccup)
+        tof_enable=False,
+        tof_escape_cooldown_ms=900,
     ):
         self.base_fwd = float(base_fwd)
         self.turn_gain = float(turn_gain)
@@ -59,10 +55,8 @@ class NavControllerV1:
         self.escape_turn_s = float(escape_turn_s)
         self.escape_turn_dir = str(escape_turn_dir)
 
-        self.sonar_escape_enable = bool(sonar_escape_enable)
-        self.sonar_debounce_s = max(0.0, float(sonar_debounce_ms) / 1000.0)
-        self.sonar_cooldown_s = max(0.0, float(sonar_cooldown_ms) / 1000.0)
-        self.sonar_stale_s = max(0.0, float(sonar_stale_ms) / 1000.0)
+        self.tof_enable = bool(tof_enable)
+        self.tof_cooldown_s = max(0.0, float(tof_escape_cooldown_ms) / 1000.0)
 
         self.mode = self.MODE_DRIVE
         self._blocked_streak = 0
@@ -70,9 +64,7 @@ class NavControllerV1:
         self._escape_until = 0.0
         self._escape_dir = +1.0  # +1 right, -1 left
 
-        # --- NEW sonar bookkeeping ---
-        self._sonar_block_since = None
-        self._sonar_cooldown_until = 0.0
+        self._tof_cooldown_until = 0.0
 
         # last commanded
         self.cmd_t = 0.0
@@ -88,8 +80,7 @@ class NavControllerV1:
         self._escape_until = now + self.escape_back_s
         if preferred_dir in (-1.0, +1.0):
             self._escape_dir = float(preferred_dir)
-        self._sonar_block_since = None
-        self._sonar_cooldown_until = now + self.sonar_cooldown_s
+        self._tof_cooldown_until = now + self.tof_cooldown_s
 
     def _pick_escape_dir(self, best_zone):
         """Choose escape turn direction based on config + best_zone (from vision)."""
@@ -105,13 +96,10 @@ class NavControllerV1:
         # alternate
         return +1.0 if self._escape_dir < 0 else -1.0
 
-    def update(self, metrics, sonar=None):
+    def update(self, metrics, tof=None):
         """
         Call every frame (or often). metrics can be None (no new decision).
-        sonar: optional dict from UART telemetry, expected keys:
-          - "brake": bool
-          - "cm": float
-          - "age_s": float (optional)
+        tof: optional evaluated ToF state (ready, stale, invalid, unavailable).
         Returns (t, r, info_dict)
         """
         now = self._now()
@@ -125,7 +113,7 @@ class NavControllerV1:
             self.cmd_t = self.escape_back_t
             self.cmd_r = 0.0
             self.reason = "escape_back"
-            return self.cmd_t, self.cmd_r, self._info(metrics, sonar)
+            return self.cmd_t, self.cmd_r, self._info(metrics, tof)
 
         if self.mode == self.MODE_ESC_TURN:
             if now >= self._escape_until:
@@ -135,14 +123,14 @@ class NavControllerV1:
             self.cmd_t = 0.0
             self.cmd_r = float(self._escape_dir) * float(self.escape_turn)
             self.reason = "escape_turn"
-            return self.cmd_t, self.cmd_r, self._info(metrics, sonar)
+            return self.cmd_t, self.cmd_r, self._info(metrics, tof)
 
         # --- MODE_DRIVE ---
         if metrics is None:
             self.cmd_t = 0.0
             self.cmd_r = 0.0
             self.reason = "no_metrics"
-            return self.cmd_t, self.cmd_r, self._info(metrics, sonar)
+            return self.cmd_t, self.cmd_r, self._info(metrics, tof)
 
         status = metrics.get("status", "ok")
         best_open = float(metrics.get("best_open", -1.0))
@@ -176,49 +164,33 @@ class NavControllerV1:
             self.cmd_t = self.escape_back_t
             self.cmd_r = 0.0
             self.reason = "enter_escape_vision"
-            return self.cmd_t, self.cmd_r, self._info(metrics, sonar)
+            return self.cmd_t, self.cmd_r, self._info(metrics, tof)
 
-        # Trigger escape: sonar brake while we are asking to move forward (NEW)
-        if self.escape_enable and self.sonar_escape_enable and t > 0.05 and now >= self._sonar_cooldown_until:
-            sonar_brake = False
-            sonar_age_s = None
-            if isinstance(sonar, dict):
-                sonar_brake = bool(sonar.get("brake", False))
-                sonar_age_s = sonar.get("age_s", None)
-
-            # Ignore stale telemetry
-            if sonar_age_s is not None and float(sonar_age_s) > self.sonar_stale_s:
-                sonar_brake = False
-
-            if sonar_brake:
-                if self._sonar_block_since is None:
-                    self._sonar_block_since = now
-                elif (now - self._sonar_block_since) >= self.sonar_debounce_s:
+        # ToF is a forward gate. Missing or invalid data never starts a reverse.
+        if self.tof_enable and t > 0.0:
+            if not tof or tof.get("state") != "ready":
+                t = 0.0
+                r = 0.0
+                reason_drive = "tof_unavailable"
+            elif tof.get("candidate"):
+                t = 0.0
+                r = 0.0
+                reason_drive = "tof_obstacle"
+                if (self.escape_enable and tof.get("obstacle")
+                        and now >= self._tof_cooldown_until):
                     self._enter_escape(now, preferred_dir=self._pick_escape_dir(best_zone))
                     self.cmd_t = self.escape_back_t
                     self.cmd_r = 0.0
-                    self.reason = "enter_escape_sonar"
-                    return self.cmd_t, self.cmd_r, self._info(metrics, sonar)
-            else:
-                self._sonar_block_since = None
+                    self.reason = "enter_escape_tof"
+                    return self.cmd_t, self.cmd_r, self._info(metrics, tof)
 
         # Normal drive outputs
         self.cmd_t = float(t)
         self.cmd_r = float(r)
         self.reason = reason_drive
-        return self.cmd_t, self.cmd_r, self._info(metrics, sonar)
+        return self.cmd_t, self.cmd_r, self._info(metrics, tof)
 
-    def _info(self, metrics, sonar):
-        s_brake = False
-        s_cm = None
-        s_age_ms = None
-        if isinstance(sonar, dict):
-            s_brake = bool(sonar.get("brake", False))
-            s_cm = sonar.get("cm", None)
-            age_s = sonar.get("age_s", None)
-            if age_s is not None:
-                s_age_ms = int(float(age_s) * 1000)
-
+    def _info(self, metrics, tof):
         return {
             "mode": self.mode,
             "reason": self.reason,
@@ -226,9 +198,4 @@ class NavControllerV1:
             "escape_dir": float(self._escape_dir),
             "cmd_t": float(self.cmd_t),
             "cmd_r": float(self.cmd_r),
-
-            # Optional for overlay/logging
-            "sonar_brake": bool(s_brake),
-            "sonar_cm": None if s_cm is None else float(s_cm),
-            "sonar_age_ms": None if s_age_ms is None else int(s_age_ms),
         }

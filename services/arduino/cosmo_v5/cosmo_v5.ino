@@ -194,10 +194,32 @@ static int16_t tofMinMm = -1;
 static int16_t tofDistanceMm[64];
 static uint8_t tofTargetStatus[64];
 static uint32_t lastTofDiagMs = 0;
+static SemaphoreHandle_t uartTxMutex = nullptr;
+static uint32_t uartTxBytes = 0;
+static volatile bool uartReady = false;
+
+// Sent from the sensor task, never the motor loop. A missed UART frame is
+// preferable to waiting for TX space; the Pi treats old frames as unavailable.
+static void uartSendTofFrame(uint32_t stamp, const int16_t* mm, const uint8_t* status) {
+  if (!USE_UART || !uartReady || !uartTxMutex) return;
+  char line[402];
+  int n = snprintf(line, sizeof(line), "TOF,%lu,", (unsigned long)stamp);
+  for (uint8_t i = 0; i < 64; i++)
+    n += snprintf(line + n, sizeof(line) - n, "%04X", (unsigned int)(uint16_t)mm[i]);
+  line[n++] = ',';
+  for (uint8_t i = 0; i < 64; i++)
+    n += snprintf(line + n, sizeof(line) - n, "%02X", (unsigned int)status[i]);
+  line[n++] = '\n';
+  if (xSemaphoreTake(uartTxMutex, 0) != pdTRUE) return;
+  if (Serial2.availableForWrite() >= n) {
+    Serial2.write((const uint8_t*)line, n);
+    uartTxBytes += n;
+  }
+  xSemaphoreGive(uartTxMutex);
+}
 
 // UART debug state
 static uint32_t uartRxBytes = 0;
-static uint32_t uartTxBytes = 0;
 static uint32_t lastUartRxMs = 0;
 static char     lastUartLine[96] = {0};
 static uint8_t  lastUartLineLen = 0;
@@ -570,6 +592,7 @@ static void tofTask(void*) {
       tofValidZones = valid;
       tofMinMm = minimum;
       portEXIT_CRITICAL(&tofMux);
+      uartSendTofFrame(millis(), frame.distance_mm, frame.target_status);
     }
     vTaskDelay(pdMS_TO_TICKS(20));
   }
@@ -644,9 +667,13 @@ static void rtrim_inplace(char* s) {
 static void uartWriteLine(const char* line) {
   if (!USE_UART) return;
   size_t n = strlen(line);
-  Serial2.write((const uint8_t*)line, n);
-  Serial2.write('\n');
-  uartTxBytes += (uint32_t)(n + 1);
+  if (!uartTxMutex || xSemaphoreTake(uartTxMutex, 0) != pdTRUE) return;
+  if (Serial2.availableForWrite() >= (int)(n + 1)) {
+    Serial2.write((const uint8_t*)line, n);
+    Serial2.write('\n');
+    uartTxBytes += (uint32_t)(n + 1);
+  }
+  xSemaphoreGive(uartTxMutex);
 }
 
 static void uartSendStatMaybe(bool brakeActive) {
@@ -663,16 +690,11 @@ static void uartSendStatMaybe(bool brakeActive) {
   lastBrakeSent  = brakeActive;
   lastFaultSent  = stallFault;
 
-  // Keep the existing positional UART protocol, including the disabled
-  // sonar fields. ToF diagnostics use USB serial and HTTP only.
-  // First 3 fields match the old parser:
-  //   STAT,<brake>,<cm>
-  // Extras are optional for richer debugging:
-  //   STAT,<brake>,<cm>,<status>,<miss>,<close>,fault=<STALL|NONE>
+  // Preserve the existing STAT wire format for other listeners. Its sonar
+  // placeholders remain disabled; the ToF grid is sent separately.
   char line[96];
   snprintf(line, sizeof(line), "STAT,%d,-1.0,disabled,0,0,fault=%s",
-           brakeActive ? 1 : 0,
-           stallFault ? "STALL" : "NONE");
+           brakeActive ? 1 : 0, stallFault ? "STALL" : "NONE");
 
   uartWriteLine(line);
 }
@@ -718,7 +740,10 @@ static void handleUartLine(char* line) {
 static void setupUart() {
   if (!USE_UART) return;
   Serial.printf("[UART] Starting Serial2 @ %lu (RX=%d TX=%d)\n", (unsigned long)UART_BAUD, UART_RX, UART_TX);
+  uartTxMutex = xSemaphoreCreateMutex();
+  Serial2.setTxBufferSize(512);
   Serial2.begin(UART_BAUD, SERIAL_8N1, UART_RX, UART_TX);
+  uartReady = true;
   uartWriteLine("READY");
 }
 static void uartRxLoop() {

@@ -1,0 +1,178 @@
+"""UART ToF frames and conservative floor-relative obstacle detection."""
+
+import statistics
+import threading
+import time
+
+
+def parse_tof_line(line):
+    """TOF,<ESP32 millis>,<64 uint16 hex distances>,<64 uint8 hex statuses>."""
+    parts = line.strip().split(",")
+    if len(parts) != 4 or parts[0] != "TOF":
+        raise ValueError("bad ToF frame")
+    stamp = int(parts[1])
+    if stamp < 0 or len(parts[2]) != 256 or len(parts[3]) != 128:
+        raise ValueError("bad ToF frame size")
+    distances = [int(parts[2][i : i + 4], 16) for i in range(0, 256, 4)]
+    statuses = [int(parts[3][i : i + 2], 16) for i in range(0, 128, 2)]
+    return stamp, distances, statuses
+
+
+class LatestTof:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._frame = None
+        self._received = 0.0
+        self._stamp = None
+
+    def update_line(self, line):
+        try:
+            stamp, distances, statuses = parse_tof_line(line)
+        except ValueError:
+            self.mark_invalid()
+            raise
+        with self._lock:
+            if stamp != self._stamp:
+                self._frame = (distances, statuses)
+                self._received = time.monotonic()
+                self._stamp = stamp
+
+    def mark_invalid(self):
+        with self._lock:
+            self._frame = ([], [])
+            self._received = time.monotonic()
+            self._stamp = None
+
+    def snapshot(self):
+        with self._lock:
+            frame, received, stamp = self._frame, self._received, self._stamp
+        return frame, (time.monotonic() - received) * 1000 if received else None, stamp
+
+
+class TofObstacle:
+    def __init__(
+        self,
+        max_mm=350,
+        floor_margin_mm=80,
+        bottom_margin_mm=40,
+        min_zones=2,
+        confirm_frames=2,
+        stale_ms=500,
+        min_valid_zones=12,
+    ):
+        self.max_mm = max_mm
+        self.floor_margin_mm = floor_margin_mm
+        self.bottom_margin_mm = bottom_margin_mm
+        self.min_zones = min_zones
+        self.confirm_frames = confirm_frames
+        self.stale_ms = stale_ms
+        self.min_valid_zones = min_valid_zones
+        self._last_stamp = None
+        self._streak = 0
+
+    def evaluate(self, snapshot):
+        frame, age_ms, stamp = snapshot
+        result = {
+            "state": "unavailable",
+            "age_ms": age_ms,
+            "obstacle": False,
+            "candidate": False,
+            "nearest_mm": None,
+            "corridor_mm": None,
+            "floor_mm": None,
+            "cluster_zones": 0,
+        }
+        if frame is None:
+            self._streak = 0
+            return result
+        if age_ms is None or age_ms > self.stale_ms:
+            result["state"] = "stale"
+            self._streak = 0
+            return result
+        distances, statuses = frame
+        if len(distances) != 64 or len(statuses) != 64:
+            result["state"] = "invalid"
+            self._streak = 0
+            return result
+
+        def valid(i):
+            return statuses[i] in (5, 6, 9) and 30 <= distances[i] <= 4000
+
+        if sum(valid(i) for i in range(64)) < self.min_valid_zones:
+            result["state"] = "invalid"
+            self._streak = 0
+            return result
+        if sum(valid(r * 8 + c) for r in range(8) for c in range(2, 6)) < 8:
+            result["state"] = "invalid"
+            self._streak = 0
+            return result
+        result["corridor_mm"] = min(
+            distances[r * 8 + c]
+            for r in range(8)
+            for c in range(2, 6)
+            if valid(r * 8 + c)
+        )
+
+        # Compare each central zone with floor on the same row. The bottom row
+        # remains eligible; its smaller margin allows a low cube to stand out.
+        cells = set()
+        floors = []
+        for row in range(8):
+            sides = [
+                distances[row * 8 + col] for col in (0, 1, 6, 7) if valid(row * 8 + col)
+            ]
+            if len(sides) < 2:
+                if any(
+                    valid(row * 8 + col) and distances[row * 8 + col] <= self.max_mm
+                    for col in range(2, 6)
+                ):
+                    result["state"] = "invalid"
+                    self._streak = 0
+                    return result
+                continue
+            floor = statistics.median(sides)
+            floors.append(floor)
+            for col in range(2, 6):
+                i = row * 8 + col
+                margin = self.bottom_margin_mm if row == 7 else self.floor_margin_mm
+                if (
+                    valid(i)
+                    and distances[i] <= self.max_mm
+                    and distances[i] <= floor - margin
+                ):
+                    cells.add((row, col))
+
+        if len(floors) < 5:
+            result["state"] = "invalid"
+            self._streak = 0
+            return result
+
+        # Require adjacent zones, with status 6/9 contributing half a zone.
+        while cells:
+            start = cells.pop()
+            cluster = {start}
+            pending = [start]
+            while pending:
+                row, col = pending.pop()
+                neighbors = {
+                    (row - 1, col),
+                    (row + 1, col),
+                    (row, col - 1),
+                    (row, col + 1),
+                } & cells
+                cells -= neighbors
+                cluster |= neighbors
+                pending.extend(neighbors)
+            weight = sum(1 if statuses[r * 8 + c] == 5 else 0.5 for r, c in cluster)
+            if len(cluster) >= self.min_zones and weight >= self.min_zones - 0.5:
+                result["candidate"] = True
+                result["cluster_zones"] = max(result["cluster_zones"], len(cluster))
+                distance = min(distances[r * 8 + c] for r, c in cluster)
+                result["nearest_mm"] = min(result["nearest_mm"] or distance, distance)
+        result["floor_mm"] = min(floors) if floors else None
+        if stamp != self._last_stamp:
+            self._streak = self._streak + 1 if result["candidate"] else 0
+            self._last_stamp = stamp
+        result["obstacle"] = self._streak >= self.confirm_frames and result["candidate"]
+        result["state"] = "ready"
+        return result
