@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import math
 import os
 import threading
 from dataclasses import dataclass
@@ -63,7 +64,10 @@ class LatestCommandStore:
         try:
             v = float(payload.get("v"))
             omega = float(payload.get("omega"))
+            if not math.isfinite(v) or not math.isfinite(omega):
+                raise ValueError("nonfinite velocity")
         except Exception:
+            self.clear()
             return False
 
         ttl_raw = payload.get("ttl_ms", default_ttl_ms)
@@ -116,6 +120,9 @@ class Config:
     cmd_ttl_ms: int
     v_max: float
     w_max: float
+    wheel_diameter_m: float
+    wheel_track_width_m: float
+    max_wheel_rpm: float
     uart_drive_fmt: str
     uart_stop_cmd: str
 
@@ -147,13 +154,33 @@ def clamp(x: float, lo: float, hi: float) -> float:
     return lo if x < lo else hi if x > hi else x
 
 
+def velocity_to_drive(
+    v: float, omega: float, diameter: float, track_width: float, max_rpm: float
+) -> tuple[float, float]:
+    if not all(math.isfinite(x) for x in (v, omega, diameter, track_width, max_rpm)):
+        raise ValueError("velocity and wheel parameters must be finite")
+    if diameter <= 0 or track_width <= 0 or max_rpm <= 0:
+        raise ValueError("wheel parameters must be positive")
+
+    rpm_left = (v - omega * track_width / 2) * 60 / (math.pi * diameter)
+    rpm_right = (v + omega * track_width / 2) * 60 / (math.pi * diameter)
+    if not math.isfinite(rpm_left) or not math.isfinite(rpm_right):
+        raise ValueError("wheel RPM must be finite")
+    scale = max(1.0, abs(rpm_left) / max_rpm, abs(rpm_right) / max_rpm)
+    rpm_left /= scale
+    rpm_right /= scale
+    return (rpm_left + rpm_right) / (2 * max_rpm), (rpm_left - rpm_right) / (
+        2 * max_rpm
+    )
+
+
 def normalize_format(s: str) -> str:
     s = s if s.endswith("\n") else s + "\n"
     return s
 
 
 def build_config() -> Config:
-    return Config(
+    config = Config(
         mqtt_host=env_str("MQTT_HOST", "127.0.0.1"),
         mqtt_port=env_int("MQTT_PORT", 1883),
         mqtt_user=env_str("MQTT_USERNAME", ""),
@@ -168,9 +195,22 @@ def build_config() -> Config:
         cmd_ttl_ms=env_int("CMD_TTL_MS", 400),
         v_max=env_float("V_MAX", 0.10),
         w_max=env_float("W_MAX", 0.35),
+        wheel_diameter_m=env_float("WHEEL_DIAMETER_M", 0.067),
+        wheel_track_width_m=env_float("WHEEL_TRACK_WIDTH_M", 0.158),
+        max_wheel_rpm=env_float("MAX_WHEEL_RPM", 100.0),
         uart_drive_fmt=normalize_format(env_str("UART_DRIVE_FMT", "DRV,{v:.2f},{omega:.2f}")),
         uart_stop_cmd=normalize_format(env_str("UART_STOP_CMD", "STOP")),
     )
+    if any(
+        not math.isfinite(x) or x <= 0
+        for x in (
+            config.wheel_diameter_m,
+            config.wheel_track_width_m,
+            config.max_wheel_rpm,
+        )
+    ):
+        raise ValueError("wheel configuration must be positive and finite")
+    return config
 
 
 def mqtt_setup(config: Config, store: LatestCommandStore, stop_event: threading.Event, connected: threading.Event, force_stop: threading.Event) -> mqtt.Client:
@@ -201,10 +241,15 @@ def mqtt_setup(config: Config, store: LatestCommandStore, stop_event: threading.
         try:
             payload = json.loads((msg.payload or b"").decode("utf-8"))
         except Exception:
+            store.clear()
+            force_stop.set()
             return
         if not isinstance(payload, dict):
+            store.clear()
+            force_stop.set()
             return
-        store.update_from_payload(payload, default_ttl_ms=config.cmd_ttl_ms)
+        if not store.update_from_payload(payload, default_ttl_ms=config.cmd_ttl_ms):
+            force_stop.set()
 
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
@@ -312,7 +357,14 @@ def uart_loop(
             source = cmd.source
 
         if active:
-            line = config.uart_drive_fmt.format(v=v_cmd, omega=w_cmd)
+            throttle, turn = velocity_to_drive(
+                v_cmd,
+                w_cmd,
+                config.wheel_diameter_m,
+                config.wheel_track_width_m,
+                config.max_wheel_rpm,
+            )
+            line = config.uart_drive_fmt.format(v=throttle, omega=turn)
             write_bytes(line.encode("ascii", errors="ignore"))
         else:
             send_stop()
