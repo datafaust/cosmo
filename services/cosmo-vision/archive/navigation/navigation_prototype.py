@@ -4,8 +4,8 @@ navigation_prototype.py (v2.2)
 
 MJPEG -> decision -> overlay -> HTTP stream
 + CSV log on decision frames
-+ Optional UART DRV keepalive to ESP32 (ESP32 owns sonar braking)
-+ NEW: optional UART telemetry parsing (STAT lines) to trigger escape on sonar braking
++ Optional UART DRV keepalive to ESP32, with a stale-command STOP
++ Optional UART STAT parsing (v5 emits STAT, but sonar braking is disabled)
 
 Endpoints:
   - /             simple HTML page
@@ -67,15 +67,24 @@ class LatestCmd:
         self._lock = threading.Lock()
         self.throttle = 0.0
         self.turn = 0.0
+        self.updated_at = None
 
     def set(self, t, r):
         with self._lock:
             self.throttle = float(t)
             self.turn = float(r)
+            self.updated_at = time.monotonic()
 
     def get(self):
         with self._lock:
-            return float(self.throttle), float(self.turn)
+            return float(self.throttle), float(self.turn), self.updated_at
+
+
+def uart_command(latest_cmd, stale_ms):
+    t, r, updated_at = latest_cmd.get()
+    if updated_at is None or (time.monotonic() - updated_at) * 1000 > stale_ms:
+        return b"STOP\n"
+    return f"DRV,{t:.2f},{r:.2f}\n".encode("ascii")
 
 
 class LatestSonar:
@@ -386,9 +395,8 @@ def start_uart_threads(args, latest_cmd, latest_sonar, stop):
     def send_loop():
         period = 1.0 / max(1.0, float(args.uart_hz))
         while not stop.is_set():
-            t, r = latest_cmd.get()
             try:
-                ser.write(f"DRV,{t:.2f},{r:.2f}\n".encode("ascii"))
+                ser.write(uart_command(latest_cmd, args.cmd_stale_ms))
             except Exception:
                 break
             time.sleep(period)
@@ -618,6 +626,8 @@ def main():
     ap.add_argument("--uart-port", default="/dev/serial0")
     ap.add_argument("--uart-baud", type=int, default=115200)
     ap.add_argument("--uart-hz", type=float, default=10.0)
+    ap.add_argument("--cmd-stale-ms", type=int, default=400,
+                    help="Send STOP if navigation has not updated the command within this many ms")
 
     # Controller / drive mapping
     ap.add_argument("--base-fwd", type=float, default=0.14)
@@ -645,6 +655,8 @@ def main():
                     help="If >0, exit after this many seconds (0 = run until Ctrl+C)")
 
     args = ap.parse_args()
+    if args.cmd_stale_ms <= 0:
+        ap.error("--cmd-stale-ms must be positive")
     deadline = (time.time() + args.run_seconds) if args.run_seconds and args.run_seconds > 0 else None
 
     latest = LatestFrame()
