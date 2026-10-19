@@ -100,6 +100,25 @@ static const float    SPEED_FF        = 0.45f;  // PWM fraction at TARGET_RPM_MA
 static const float    START_PWM       = 0.75f;  // brief boost for motor dead zone
 static const float    INTEGRAL_LIMIT  = 0.45f;  // maximum integral PWM contribution
 
+// ---------------- Encoder collision safeguard (initial calibration) ----------------
+static const bool USE_STALL_DETECTION = true;
+static const bool USE_STALL_RECOVERY = false; // enable only after hardware calibration
+static const float STALL_MIN_TARGET_RPM = 30.0f;
+static const float STALL_MAX_ACTUAL_RPM = 5.0f;
+static const uint32_t STALL_DURATION_MS = 400;
+static const uint32_t STALL_STARTUP_GRACE_MS = 500;
+static const float RECOVERY_BACKUP_MM = 100.0f;
+static const float RECOVERY_TURN_DEG = 30.0f;
+static const float RECOVERY_TARGET_RPM = 40.0f;
+static const uint32_t RECOVERY_STEP_TIMEOUT_MS = 2500;
+static const uint32_t RECOVERY_COOLDOWN_MS = 1000;
+static const uint8_t RECOVERY_MAX_ATTEMPTS = 2;
+static const float RECOVERY_WHEEL_DIAMETER_MM = 67.0f;
+static const float RECOVERY_TRACK_WIDTH_MM = 158.0f;
+// Both wheels must show sustained forward feedback before attempts reset.
+static const float RECOVERY_SUCCESS_RPM = 20.0f;
+static const uint32_t RECOVERY_SUCCESS_MS = 1000;
+
 // ---------------- Motor imbalance compensation ----------------
 // If mule drifts RIGHT, usually LEFT motor is stronger => reduce LEFT gain first (e.g. 0.95).
 // You can change at runtime:  /trim?l=0.95&r=1.00&turn=0.00
@@ -163,6 +182,18 @@ static float encoderRightCountsPerSecond = 0.0f;
 static float encoderLeftRpm = 0.0f;
 static float encoderRightRpm = 0.0f;
 static uint32_t encoderLastSampleMs = 0;
+
+enum class RecoveryState : uint8_t { NORMAL, BACKUP, TURN, COOLDOWN, FAULT };
+static RecoveryState recoveryState = RecoveryState::NORMAL;
+static uint8_t recoveryAttempts = 0;
+static uint8_t recoverySource = SRC_NONE;
+static bool recoveryTurnClockwise = false;
+static bool nextTurnClockwise = true;
+static bool singleWheelStalled = false;
+static const char* faultReason = "";
+static uint32_t forwardEligibleMs = 0, stallStartMs = 0, forwardSuccessMs = 0;
+static uint32_t recoveryStepMs = 0, cooldownStartMs = 0;
+static int32_t recoveryLeftStart = 0, recoveryRightStart = 0;
 
 // Sonar state (public-facing)
 float    lastDistanceCm = -1.0f;   // EMA smoothed
@@ -294,14 +325,9 @@ static void driveMotor2Pin(int pinFwd, int pinRev, float cmd) {
     writeOut(pinRev, 0);
   }
 }
-static void stopAllMotorsNow() {
+static void haltDriveOutputs() {
   driveMotor2Pin(A_IN1, A_IN2, 0);
   driveMotor2Pin(B_IN3, B_IN4, 0);
-
-  targetThrottle = 0.0f;
-  targetTurn     = 0.0f;
-  lastCmdMs      = millis();
-  lastCmdSrc     = SRC_NONE;
   leftApplied = rightApplied = 0.0f;
   leftSpeedCmd = rightSpeedCmd = 0.0f;
   targetRpmLeft = targetRpmRight = 0.0f;
@@ -309,6 +335,63 @@ static void stopAllMotorsNow() {
   leftPrevTarget = rightPrevTarget = 0.0f;
   leftStartMs = rightStartMs = 0;
   lastControlMs = encoderLastSampleMs;
+}
+static void stopAllMotorsNow() {
+  haltDriveOutputs();
+  targetThrottle = targetTurn = 0.0f;
+  lastCmdMs = millis();
+  lastCmdSrc = SRC_NONE;
+}
+
+static void resetStallTimers() {
+  forwardEligibleMs = stallStartMs = forwardSuccessMs = 0;
+  singleWheelStalled = false;
+}
+
+static void enterRecoveryFault(const char* reason) {
+  stopAllMotorsNow();
+  resetStallTimers();
+  recoveryState = RecoveryState::FAULT;
+  faultReason = reason;
+  Serial.printf("[STALL] Fault entered: %s\n", reason);
+}
+
+static void abortRecoveryStop() {
+  if (recoveryState == RecoveryState::BACKUP || recoveryState == RecoveryState::TURN) {
+    Serial.println("[STALL] Recovery aborted by STOP");
+    recoveryState = RecoveryState::NORMAL;
+  }
+  stopAllMotorsNow();
+  resetStallTimers();
+}
+
+static void clearRecoveryFault() {
+  if (recoveryState != RecoveryState::FAULT) return;
+  stopAllMotorsNow();
+  recoveryState = RecoveryState::NORMAL;
+  recoveryAttempts = 0;
+  faultReason = "";
+  resetStallTimers();
+  Serial.println("[STALL] Fault cleared");
+}
+
+// Only the source that triggered recovery may renew its command lease.
+static bool acceptDriveCommand(uint8_t source, float throttle, float turn) {
+  if (throttle == 0.0f && turn == 0.0f) {
+    abortRecoveryStop();
+    return true;
+  }
+  if (recoveryState == RecoveryState::FAULT || recoveryState == RecoveryState::COOLDOWN) return false;
+  if (recoveryState == RecoveryState::BACKUP || recoveryState == RecoveryState::TURN) {
+    if (source != recoverySource) return false;
+    lastCmdMs = millis();
+    return true; // renew lease, but never buffer motion for after recovery
+  }
+  targetThrottle = throttle;
+  targetTurn = turn;
+  lastCmdMs = millis();
+  lastCmdSrc = source;
+  return true;
 }
 
 // ===================== ENCODERS =====================
@@ -350,7 +433,7 @@ static bool sampleEncoders() {
 // Signed target and feedback are in physical-forward wheel RPM; output is a PWM fraction.
 static float speedPi(float target, float measured, float dt, uint32_t now,
                      float& integral, float& previousTarget,
-                     uint32_t& startMs, uint32_t& feedbackMs) {
+                     uint32_t& startMs, uint32_t& feedbackMs, bool startupBoost = true) {
   if (target == 0.0f) {
     integral = previousTarget = 0.0f;
     startMs = 0;
@@ -374,10 +457,115 @@ static float speedPi(float target, float measured, float dt, uint32_t now,
       integral = nextIntegral;
   } else integral = 0.0f;
   pwm += integral;
-  if (now - startMs < 250U && fabsf(target) >= 30.0f && fabsf(measured) < 5.0f)
+  if (startupBoost && now - startMs < 250U && fabsf(target) >= 30.0f && fabsf(measured) < 5.0f)
     pwm = max(pwm, START_PWM);
   if (!feedbackFresh) pwm = min(pwm, START_PWM); // missing pulses cannot wind up the drive
   return sign * clampf(pwm, 0.0f, 1.0f);
+}
+
+static const char* recoveryStateName() {
+  switch (recoveryState) {
+    case RecoveryState::NORMAL: return "normal";
+    case RecoveryState::BACKUP: return "backup";
+    case RecoveryState::TURN: return "turn";
+    case RecoveryState::COOLDOWN: return "cooldown";
+    case RecoveryState::FAULT: return "fault";
+  }
+  return "unknown";
+}
+
+static float recoveryCountsForMm(float mm) {
+  return mm * ENCODER_COUNTS_PER_REV / (PI * RECOVERY_WHEEL_DIAMETER_MM);
+}
+
+static bool updateRecovery(uint32_t now, bool encoderSampled, float& leftTarget, float& rightTarget) {
+  if (recoveryState == RecoveryState::COOLDOWN) {
+    if (now - cooldownStartMs >= RECOVERY_COOLDOWN_MS) {
+      recoveryState = RecoveryState::NORMAL;
+      Serial.println("[STALL] Recovery completed");
+    }
+    return true;
+  }
+  if (recoveryState == RecoveryState::FAULT) return true;
+  if (recoveryState != RecoveryState::BACKUP && recoveryState != RecoveryState::TURN) return false;
+
+  if (now - recoveryStepMs >= RECOVERY_STEP_TIMEOUT_MS) {
+    Serial.printf("[STALL] Recovery timeout: %s\n", recoveryStateName());
+    enterRecoveryFault(recoveryState == RecoveryState::BACKUP ? "backup_timeout" : "turn_timeout");
+    return true;
+  }
+  if (encoderSampled) {
+    const int32_t leftDelta = encoderLeftCounts - recoveryLeftStart;
+    const int32_t rightDelta = encoderRightCounts - recoveryRightStart;
+    if (recoveryState == RecoveryState::BACKUP &&
+        -leftDelta >= recoveryCountsForMm(RECOVERY_BACKUP_MM) &&
+        -rightDelta >= recoveryCountsForMm(RECOVERY_BACKUP_MM)) {
+      Serial.println("[STALL] Backup completed");
+      haltDriveOutputs();
+      recoveryState = RecoveryState::TURN;
+      recoveryStepMs = now;
+      recoveryLeftStart = encoderLeftCounts;
+      recoveryRightStart = encoderRightCounts;
+    } else if (recoveryState == RecoveryState::TURN) {
+      const float turnArcMm = PI * RECOVERY_TRACK_WIDTH_MM * RECOVERY_TURN_DEG / 360.0f;
+      const float turnCounts = recoveryCountsForMm(turnArcMm);
+      const int sign = recoveryTurnClockwise ? 1 : -1;
+      if (sign * leftDelta >= turnCounts && -sign * rightDelta >= turnCounts) {
+        Serial.println("[STALL] Turn completed");
+        stopAllMotorsNow(); // discard every command received during recovery
+        recoveryState = RecoveryState::COOLDOWN;
+        cooldownStartMs = now;
+        return true;
+      }
+    }
+  }
+  const float speed = RECOVERY_TARGET_RPM / TARGET_RPM_MAX;
+  leftTarget = (recoveryState == RecoveryState::BACKUP) ? -speed : (recoveryTurnClockwise ? speed : -speed);
+  rightTarget = (recoveryState == RecoveryState::BACKUP) ? -speed : -leftTarget;
+  return false;
+}
+
+static bool checkForwardStall(uint32_t now) {
+  const bool eligible = USE_STALL_DETECTION && CLOSED_LOOP_ENABLED && lastCmdSrc != SRC_NONE &&
+      now - lastCmdMs <= FAILSAFE_MS && targetRpmLeft >= STALL_MIN_TARGET_RPM &&
+      targetRpmRight >= STALL_MIN_TARGET_RPM;
+  if (!eligible) { resetStallTimers(); return false; }
+  if (forwardEligibleMs == 0) forwardEligibleMs = now;
+  const bool leftStopped = fabsf(encoderLeftRpm) < STALL_MAX_ACTUAL_RPM;
+  const bool rightStopped = fabsf(encoderRightRpm) < STALL_MAX_ACTUAL_RPM;
+  singleWheelStalled = leftStopped != rightStopped;
+
+  if (encoderLeftRpm >= RECOVERY_SUCCESS_RPM && encoderRightRpm >= RECOVERY_SUCCESS_RPM) {
+    if (forwardSuccessMs == 0) forwardSuccessMs = now;
+    if (now - forwardSuccessMs >= RECOVERY_SUCCESS_MS) recoveryAttempts = 0;
+  } else forwardSuccessMs = 0;
+
+  if (now - forwardEligibleMs < STALL_STARTUP_GRACE_MS || !leftStopped || !rightStopped) {
+    stallStartMs = 0;
+    return false;
+  }
+  if (stallStartMs == 0) stallStartMs = now;
+  if (now - stallStartMs < STALL_DURATION_MS) return false;
+
+  Serial.printf("[STALL] Both wheels stalled at targets %.1f/%.1f RPM\n", targetRpmLeft, targetRpmRight);
+  recoverySource = lastCmdSrc;
+  haltDriveOutputs();
+  targetThrottle = targetTurn = 0.0f;
+  resetStallTimers();
+  if (!USE_STALL_RECOVERY) enterRecoveryFault("stall_recovery_disabled");
+  else if (recoveryAttempts >= RECOVERY_MAX_ATTEMPTS) enterRecoveryFault("attempt_limit");
+  else {
+    recoveryAttempts++;
+    recoveryTurnClockwise = nextTurnClockwise;
+    nextTurnClockwise = !nextTurnClockwise;
+    recoveryState = RecoveryState::BACKUP;
+    recoveryStepMs = now;
+    recoveryLeftStart = encoderLeftCounts;
+    recoveryRightStart = encoderRightCounts;
+    Serial.printf("[STALL] Recovery started: attempt %u, turn %s\n",
+                  recoveryAttempts, recoveryTurnClockwise ? "clockwise" : "counterclockwise");
+  }
+  return true;
 }
 
 // ===================== SONAR (NON-BLOCKING) =====================
@@ -618,7 +806,8 @@ static void handleUartLine(char* line) {
   lastUartLine[sizeof(lastUartLine) - 1] = 0;
   lastUartLineLen = (uint8_t)min((size_t)95, strlen(lastUartLine));
 
-  if (strncmp(s, "STOP", 4) == 0) { stopAllMotorsNow(); uartWriteLine("OK STOP"); return; }
+  if (strcmp(s, "STOP") == 0) { abortRecoveryStop(); uartWriteLine("OK STOP"); return; }
+  if (strcmp(s, "CLEAR_FAULT") == 0) { clearRecoveryFault(); uartWriteLine("OK CLEAR_FAULT"); return; }
   if (strncmp(s, "PING", 4) == 0) { uartWriteLine("PONG"); return; }
 
   if (strncmp(s, "DRV", 3) == 0) {
@@ -632,10 +821,10 @@ static void handleUartLine(char* line) {
     float r = (float)strtod(p, &end2);
     if (end2 == p) { uartWriteLine("ERR DRV bad_turn"); return; }
 
-    targetThrottle = clampf(t, -1.0f, 1.0f);
-    targetTurn     = clampf(r, -1.0f, 1.0f);
-    lastCmdMs      = millis();
-    lastCmdSrc     = SRC_UART;
+    if (!acceptDriveCommand(SRC_UART, clampf(t, -1.0f, 1.0f), clampf(r, -1.0f, 1.0f))) {
+      uartWriteLine("ERR DRV recovery_or_fault");
+      return;
+    }
 
     char ack[64];
     snprintf(ack, sizeof(ack), "OK DRV %.2f %.2f", (double)targetThrottle, (double)targetTurn);
@@ -963,6 +1152,7 @@ static void setupWeb() {
   });
 
   server.on("/debug", []() {
+    const uint32_t now = millis();
     uint32_t uartAge = (USE_UART && lastUartRxMs > 0) ? (millis() - lastUartRxMs) : 999999;
 
     String j;
@@ -979,6 +1169,15 @@ static void setupWeb() {
     j += "\"targetRpmRight\":"; j += String(targetRpmRight, 1); j += ",";
     j += "\"leftPwm\":"; j += String((int)(fabsf(leftApplied) * PWM_MAX)); j += ",";
     j += "\"rightPwm\":"; j += String((int)(fabsf(rightApplied) * PWM_MAX)); j += ",";
+    j += "\"stall_active\":"; j += (stallStartMs != 0 ? "true" : "false"); j += ",";
+    j += "\"singleWheelStalled\":"; j += (singleWheelStalled ? "true" : "false"); j += ",";
+    j += "\"stall_elapsed_ms\":"; j += String((unsigned long)(stallStartMs ? now - stallStartMs : 0)); j += ",";
+    j += "\"recovery_state\":\""; j += recoveryStateName(); j += "\",";
+    j += "\"recovery_attempts\":"; j += String(recoveryAttempts); j += ",";
+    j += "\"recovery_elapsed_ms\":";
+    j += String((unsigned long)((recoveryState == RecoveryState::BACKUP || recoveryState == RecoveryState::TURN) ? now - recoveryStepMs : 0)); j += ",";
+    j += "\"recovery_enabled\":"; j += (USE_STALL_RECOVERY ? "true" : "false"); j += ",";
+    j += "\"fault_reason\":\""; j += faultReason; j += "\",";
 
     j += "\"encoders\":{";
     j += "\"leftCounts\":"; j += String((long)encoderLeftCounts); j += ",";
@@ -1012,15 +1211,20 @@ static void setupWeb() {
     float t = server.hasArg("t") ? server.arg("t").toFloat() : 0.0f;
     float r = server.hasArg("r") ? server.arg("r").toFloat() : 0.0f;
 
-    targetThrottle = clampf(t, -1.0f, 1.0f);
-    targetTurn     = clampf(r, -1.0f, 1.0f);
-    lastCmdMs      = millis();
-    lastCmdSrc     = SRC_WEB;
+    const bool accepted = acceptDriveCommand(SRC_WEB, clampf(t, -1.0f, 1.0f), clampf(r, -1.0f, 1.0f));
+    server.send(accepted ? 200 : 409, "text/plain", accepted ? "OK" : "recovery_or_fault");
+  });
 
+  server.on("/clear_fault", []() {
+    clearRecoveryFault();
     server.send(200, "text/plain", "OK");
   });
 
   server.on("/motortest", []() {
+    if (recoveryState != RecoveryState::NORMAL) {
+      server.send(409, "text/plain", "recovery_or_fault");
+      return;
+    }
     targetThrottle = 0.6f;
     targetTurn = 0.0f;
     lastCmdMs = millis();
@@ -1057,6 +1261,7 @@ static void setupWeb() {
 
         if (upload.status == UPLOAD_FILE_START) {
           otaInProgress = true;
+          recoveryState = RecoveryState::NORMAL;
           stopAllMotorsNow();
           Serial.printf("[OTA] Start: %s\n", upload.filename.c_str());
 
@@ -1097,38 +1302,51 @@ static void updateDrive(bool encoderSampled) {
   sonarPoll();
 
   // failsafe
-  if (millis() - lastCmdMs > FAILSAFE_MS) {
-    stopAllMotorsNow();
+  const uint32_t now = millis();
+  if ((recoveryState == RecoveryState::BACKUP || recoveryState == RecoveryState::TURN) &&
+      now - lastCmdMs > FAILSAFE_MS) {
+    Serial.println("[STALL] Recovery aborted by command timeout");
+    enterRecoveryFault("command_timeout");
     uartSendStatMaybe(false);
     return;
   }
-  if (targetThrottle == 0.0f && targetTurn == 0.0f) {
+  if (recoveryState == RecoveryState::FAULT || recoveryState == RecoveryState::COOLDOWN) {
+    float unusedLeft = 0.0f, unusedRight = 0.0f;
+    updateRecovery(now, encoderSampled, unusedLeft, unusedRight);
+    uartSendStatMaybe(false);
+    return;
+  }
+  const bool recovering = recoveryState == RecoveryState::BACKUP || recoveryState == RecoveryState::TURN;
+  if (!recovering && now - lastCmdMs > FAILSAFE_MS) {
     stopAllMotorsNow();
+    resetStallTimers();
+    uartSendStatMaybe(false);
+    return;
+  }
+  if (!recovering && targetThrottle == 0.0f && targetTurn == 0.0f) {
+    stopAllMotorsNow();
+    resetStallTimers();
     uartSendStatMaybe(false);
     return;
   }
 
-  // Apply optional steering bias
-  float turnCmd = clampf(targetTurn + turnTrim, -1.0f, 1.0f);
-
-  // Arcade mix
-  float leftTarget  = clampf(targetThrottle + turnCmd, -1.0f, 1.0f);
-  float rightTarget = clampf(targetThrottle - turnCmd, -1.0f, 1.0f);
-
-  bool forwardIntent = (leftTarget > 0.05f) || (rightTarget > 0.05f);
-
-  // sonar only when moving forward
-  sonarKickIfNeeded(forwardIntent);
-
-  // bumper brake
-  const bool brake = sonarBrakeActive(forwardIntent);
-
-  // Send UART telemetry so Pi can trigger escape when we're braked while requesting forward
-  uartSendStatMaybe(brake);
-
-  if (brake) {
-    if (leftTarget  > 0) leftTarget  = 0;
-    if (rightTarget > 0) rightTarget = 0;
+  float leftTarget = 0.0f, rightTarget = 0.0f;
+  if (recovering) {
+    if (updateRecovery(now, encoderSampled, leftTarget, rightTarget)) return;
+    uartSendStatMaybe(false);
+  } else {
+    // Normal arcade mix and optional sonar brake.
+    const float turnCmd = clampf(targetTurn + turnTrim, -1.0f, 1.0f);
+    leftTarget  = clampf(targetThrottle + turnCmd, -1.0f, 1.0f);
+    rightTarget = clampf(targetThrottle - turnCmd, -1.0f, 1.0f);
+    const bool forwardIntent = (leftTarget > 0.05f) || (rightTarget > 0.05f);
+    sonarKickIfNeeded(forwardIntent);
+    const bool brake = sonarBrakeActive(forwardIntent);
+    uartSendStatMaybe(brake);
+    if (brake) {
+      if (leftTarget > 0) leftTarget = 0;
+      if (rightTarget > 0) rightTarget = 0;
+    }
   }
 
   if (CLOSED_LOOP_ENABLED) {
@@ -1140,15 +1358,17 @@ static void updateDrive(bool encoderSampled) {
     if (!encoderSampled) return;
     const float dt = (encoderLastSampleMs - lastControlMs) * 0.001f;
     lastControlMs = encoderLastSampleMs;
-    leftSpeedCmd = (leftTarget == 0.0f) ? 0.0f : slewToward(leftSpeedCmd, leftTarget, SLEW_PER_UPDATE);
-    rightSpeedCmd = (rightTarget == 0.0f) ? 0.0f : slewToward(rightSpeedCmd, rightTarget, SLEW_PER_UPDATE);
+    leftSpeedCmd = recovering ? leftTarget :
+        (leftTarget == 0.0f ? 0.0f : slewToward(leftSpeedCmd, leftTarget, SLEW_PER_UPDATE));
+    rightSpeedCmd = recovering ? rightTarget :
+        (rightTarget == 0.0f ? 0.0f : slewToward(rightSpeedCmd, rightTarget, SLEW_PER_UPDATE));
     targetRpmLeft = leftSpeedCmd * TARGET_RPM_MAX;
     targetRpmRight = rightSpeedCmd * TARGET_RPM_MAX;
-    const uint32_t now = millis();
+    if (!recovering && checkForwardStall(now)) return;
     leftApplied = speedPi(targetRpmLeft, encoderLeftRpm, dt, now,
-                          leftIntegral, leftPrevTarget, leftStartMs, leftFeedbackMs);
+                          leftIntegral, leftPrevTarget, leftStartMs, leftFeedbackMs, !recovering);
     rightApplied = speedPi(targetRpmRight, encoderRightRpm, dt, now,
-                           rightIntegral, rightPrevTarget, rightStartMs, rightFeedbackMs);
+                           rightIntegral, rightPrevTarget, rightStartMs, rightFeedbackMs, !recovering);
     if (INVERT_LEFT) leftApplied = -leftApplied;
     if (INVERT_RIGHT) rightApplied = -rightApplied;
     leftApplied = applyGain(leftApplied, leftGain);
