@@ -183,7 +183,7 @@ static uint32_t forwardEligibleMs = 0, stallStartMs = 0, forwardSuccessMs = 0;
 static uint32_t recoveryStepMs = 0, cooldownStartMs = 0;
 static int32_t recoveryLeftStart = 0, recoveryRightStart = 0;
 
-// Only a compact snapshot crosses cores; the full grid stays in the sensor task.
+// The latest frame and its summary cross cores as one snapshot.
 static SparkFun_VL53L5CX tof;
 static portMUX_TYPE tofMux = portMUX_INITIALIZER_UNLOCKED;
 static bool tofUnavailable = false;
@@ -191,6 +191,8 @@ static uint32_t tofStartedMs = 0;
 static uint32_t tofFrameMs = 0;
 static uint8_t tofValidZones = 0;
 static int16_t tofMinMm = -1;
+static int16_t tofDistanceMm[64];
+static uint8_t tofTargetStatus[64];
 static uint32_t lastTofDiagMs = 0;
 
 // UART debug state
@@ -562,6 +564,8 @@ static void tofTask(void*) {
         }
       }
       portENTER_CRITICAL(&tofMux);
+      memcpy(tofDistanceMm, frame.distance_mm, sizeof(tofDistanceMm));
+      memcpy(tofTargetStatus, frame.target_status, sizeof(tofTargetStatus));
       tofFrameMs = millis();
       tofValidZones = valid;
       tofMinMm = minimum;
@@ -593,12 +597,16 @@ static void setupTof() {
 }
 
 static void tofSnapshot(const char*& state, uint32_t& ageMs,
-                        uint8_t& validZones, int16_t& minMm) {
+                        uint8_t& validZones, int16_t& minMm,
+                        int16_t* distanceMm = nullptr,
+                        uint8_t* targetStatus = nullptr) {
   uint32_t frameMs;
   portENTER_CRITICAL(&tofMux);
   frameMs = tofFrameMs;
   validZones = tofValidZones;
   minMm = tofMinMm;
+  if (distanceMm) memcpy(distanceMm, tofDistanceMm, sizeof(tofDistanceMm));
+  if (targetStatus) memcpy(targetStatus, tofTargetStatus, sizeof(tofTargetStatus));
   portEXIT_CRITICAL(&tofMux);
 
   ageMs = frameMs ? millis() - frameMs : UINT32_MAX;
@@ -950,16 +958,48 @@ static void setupWeb() {
     uint32_t ageMs;
     uint8_t validZones;
     int16_t minMm;
-    tofSnapshot(state, ageMs, validZones, minMm);
+    int16_t distanceMm[64];
+    uint8_t targetStatus[64];
+    tofSnapshot(state, ageMs, validZones, minMm, distanceMm, targetStatus);
     String j;
-    j.reserve(120);
+    j.reserve(1000);
     j += "{\"state\":\""; j += state; j += "\",";
     j += "\"ageMs\":";
     if (ageMs == UINT32_MAX) j += "null";
     else j += String((unsigned long)ageMs);
     j += ",";
     j += "\"validZones\":"; j += String(validZones); j += ",";
-    j += "\"minMm\":"; j += String(minMm);
+    j += "\"minMm\":"; j += String(minMm); j += ",";
+    j += "\"distanceMm\":";
+    if (ageMs == UINT32_MAX) j += "null";
+    else {
+      j += "[";
+      for (uint8_t row = 0; row < 8; row++) {
+        if (row) j += ",";
+        j += "[";
+        for (uint8_t col = 0; col < 8; col++) {
+          if (col) j += ",";
+          j += String(distanceMm[row * 8 + (7 - col)]);
+        }
+        j += "]";
+      }
+      j += "]";
+    }
+    j += ",\"targetStatus\":";
+    if (ageMs == UINT32_MAX) j += "null";
+    else {
+      j += "[";
+      for (uint8_t row = 0; row < 8; row++) {
+        if (row) j += ",";
+        j += "[";
+        for (uint8_t col = 0; col < 8; col++) {
+          if (col) j += ",";
+          j += String(targetStatus[row * 8 + (7 - col)]);
+        }
+        j += "]";
+      }
+      j += "]";
+    }
     j += "}";
     server.send(200, "application/json", j);
   });

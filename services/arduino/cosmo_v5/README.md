@@ -3,8 +3,12 @@
 Install **SparkFun VL53L5CX Arduino Library** and use the ESP32 board package.
 Connect the Qwiic sensor to 3.3 V, GND, SDA GPIO21, and SCL GPIO22. The firmware
 uses address 0x29, 400 kHz I²C, 8×8 resolution, and 10 Hz ranging. USB serial
-prints one summary per second; `http://192.168.4.1/tof` returns state, frame age,
-valid-zone count, and the nearest usable distance in millimetres. Status 5 is
+prints one summary per second; `http://192.168.4.1/tof` returns `state`, `ageMs`,
+`validZones`, `minMm`, `distanceMm`, and `targetStatus`. The last two fields are
+8×8 arrays of raw millimetre distances and matching status codes, with rows
+top-to-bottom and columns in camera-style left-to-right order. Before the first
+frame, both arrays and `ageMs` are `null`; stale arrays remain available as the
+last received frame and must be interpreted with `state` and `ageMs`. Status 5 is
 accepted, as are lower-confidence statuses 6 and 9; zero distances are rejected.
 `minMm: -1` or a state other than `READY` means there is no current usable
 distance. The minimum may include the floor and is **not** an obstacle decision.
