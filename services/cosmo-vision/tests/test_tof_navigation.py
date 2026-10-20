@@ -2,6 +2,7 @@ import csv
 import json
 from pathlib import Path
 import sys
+import types
 
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "archive" / "naviga
 from nav_controller_v1 import NavControllerV1  # noqa: E402
 from nav_decision_v2 import NavDecisionV2  # noqa: E402
 import navigation_prototype as nav  # noqa: E402
+import capture_tof_frames  # noqa: E402
 from tof_obstacle import LatestTof, TofObstacle, parse_tof_line  # noqa: E402
 
 
@@ -248,22 +250,92 @@ def test_coverage_diagnostics_capture_before_invalid_and_recovery(tmp_path):
     ]
     before, invalid, invalid_uart, recovered, recovered_uart = rows
     assert [row["stamp"] for row in (before, invalid, recovered)] == ["1", "2", "4"]
-    assert all(row["mono_ms"] for row in rows)
+    assert all(row["mono_ms"] and row["observed_unix_ms"] for row in rows)
     assert invalid["tof_reason"] == "insufficient_center_coverage"
     assert invalid["valid_zones"] == str(invalid_info["valid_zones"])
     assert invalid["center_valid"] == str(invalid_info["center_valid"]) == "7"
     assert [float(invalid["cmd_t"]), float(invalid["cmd_r"])] == [invalid_t, invalid_r] == [0.0, 0.0]
     assert clear_info["state"] == recovered_info["state"] == "ready"
     assert clear_t == recovered_t == controller.base_fwd
-    assert json.loads(before["center_zones"])[0] == [center[0], 5, distances[center[0]], 1]
-    zones = {zone[0]: zone for zone in json.loads(invalid["center_zones"])}
-    assert len(zones) == 32
-    assert zones[center[7]] == [center[7], 5, 5000, 0]
-    assert zones[center[8]] == [center[8], 9, 20, 0]
-    assert zones[center[9]] == [center[9], 0, distances[center[9]], 0]
+    assert json.loads(before["distances_mm"]) == distances
+    assert json.loads(before["statuses"]) == statuses
+    assert json.loads(invalid["distances_mm"]) == invalid_distances
+    assert json.loads(invalid["statuses"]) == invalid_statuses
+    assert json.loads(recovered["distances_mm"]) == distances
+    assert json.loads(recovered["statuses"]) == statuses
+    valid = json.loads(invalid["valid"])
+    assert len(valid) == 64
+    assert valid[center[7]] == valid[center[8]] == valid[center[9]] == 0
+    assert invalid["floor_reference_mask"] == str(255)
+    assert invalid["floor_rows_mask"] == str(invalid_info["floor_rows_mask"])
     assert invalid_uart["uart_command"] == "DRV,0.00,0.00"
+    assert invalid_uart["distances_mm"] == invalid_uart["statuses"] == ""
     assert recovered_uart["uart_command"] == "DRV,0.14,0.00"
     assert recovered["center_valid"] == "32"
+
+
+def test_diagnostics_sample_limit_and_raw_frame_round_trip(tmp_path):
+    path = tmp_path / "samples.csv"
+    csv_file, writer = nav.ensure_csv(str(path), "overwrite", nav.TofCoverageDiagnostics.FIELDS)
+    diagnostics = nav.TofCoverageDiagnostics(writer, csv_file, sample_limit=2)
+    detector = TofObstacle()
+    distances = [30 + index * 61 for index in range(64)]
+    statuses = [(5, 6, 9, 0, 255)[index % 5] for index in range(64)]
+    originals = []
+    for stamp in (1, 1, 2, 3):
+        snapshot = reading(distances.copy(), statuses.copy(), stamp)
+        info = detector.evaluate(snapshot)
+        diagnostics.observe(snapshot, info, 0.0, 0.0, "drive")
+        if stamp in (1, 2) and len(originals) < stamp:
+            originals.append((snapshot, info["reason"]))
+    csv_file.close()
+
+    with path.open(newline="") as handle:
+        samples = [row for row in csv.DictReader(handle) if row["event"] == "sample"]
+    assert [row["stamp"] for row in samples] == ["1", "2"]
+    for row, (original, reason) in zip(samples, originals):
+        restored = (json.loads(row["distances_mm"]), json.loads(row["statuses"]))
+        assert restored == original[0]
+        assert len(restored[0]) == len(restored[1]) == 64
+        assert json.loads(row["valid"]) == [
+            int(status in (5, 6, 9) and 30 <= distance <= 4000)
+            for distance, status in zip(*restored)
+        ]
+        assert row["tof_reason"] == reason
+        replay = TofObstacle().evaluate((restored, 0, int(row["stamp"])))
+        assert replay["reason"] == reason
+
+
+def test_stationary_capture_is_bounded_and_never_writes_uart(tmp_path, monkeypatch):
+    distances, statuses = floor_frame()
+    line = ("TOF,123," + "".join(f"{distance:04X}" for distance in distances)
+            + "," + "".join(f"{status:02X}" for status in statuses) + "\n").encode()
+
+    class ReadOnlyPort:
+        def __init__(self, *args, **kwargs):
+            self.lines = iter((line, line.replace(b"TOF,123,", b"TOF,124,")))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def readline(self):
+            return next(self.lines)
+
+        def write(self, command):
+            raise AssertionError("stationary capture must not write UART")
+
+    path = tmp_path / "stationary.csv"
+    monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace(Serial=ReadOnlyPort))
+    monkeypatch.setattr(sys, "argv", ["capture_tof_frames.py", "--tof-diag-csv",
+                                    str(path), "--samples", "2"])
+    capture_tof_frames.main()
+    with path.open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [row["stamp"] for row in rows if row["event"] == "sample"] == ["123", "124"]
+    assert all(row["mode"] == "stationary" for row in rows)
 
 
 def test_coverage_recovery_before_uart_send_does_not_claim_a_stop(tmp_path):
