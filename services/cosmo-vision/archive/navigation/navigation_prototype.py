@@ -340,8 +340,12 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, latest_tof, detector, stop,
                     row["blocked_streak"] = ctrl_info["blocked_streak"]
                     row["escape_dir"] = ctrl_info["escape_dir"]
 
-                    for key in ("state", "age_ms", "obstacle", "candidate",
-                                "nearest_mm", "corridor_mm", "floor_mm", "cluster_zones"):
+                    for key in ("state", "reason", "age_ms", "obstacle", "candidate",
+                                "nearest_mm", "corridor_mm", "floor_mm", "cluster_zones",
+                                "valid_zones", "center_valid", "center_near",
+                                "center_missing", "floor_rows_valid", "floor_rows_required",
+                                "floor_rows_mask",
+                                "center_near_rows_mask", "center_missing_rows_mask"):
                         value = tof_info.get(key)
                         row["tof_" + key] = "" if value is None else value
 
@@ -550,8 +554,12 @@ def main():
         # controller outputs
         "cmd_t", "cmd_r", "mode", "reason", "blocked_streak", "escape_dir",
 
-        "tof_state", "tof_age_ms", "tof_obstacle", "tof_candidate",
+        "tof_state", "tof_reason", "tof_age_ms", "tof_obstacle", "tof_candidate",
         "tof_nearest_mm", "tof_corridor_mm", "tof_floor_mm", "tof_cluster_zones",
+        "tof_valid_zones", "tof_center_valid", "tof_center_near",
+        "tof_center_missing", "tof_floor_rows_valid", "tof_floor_rows_required",
+        "tof_floor_rows_mask",
+        "tof_center_near_rows_mask", "tof_center_missing_rows_mask",
     ]
     csv_file, csv_writer = ensure_csv(args.csv, args.csv_mode, fieldnames)
 
