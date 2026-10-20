@@ -59,6 +59,7 @@ class TofObstacle:
         confirm_frames=2,
         stale_ms=500,
         min_valid_zones=12,
+        min_floor_mm=250,
     ):
         self.max_mm = max_mm
         self.floor_margin_mm = floor_margin_mm
@@ -67,8 +68,21 @@ class TofObstacle:
         self.confirm_frames = confirm_frames
         self.stale_ms = stale_ms
         self.min_valid_zones = min_valid_zones
+        self.min_floor_mm = min_floor_mm
         self._last_stamp = None
         self._streak = 0
+        self._obstacle_latched = False
+        self._clear_streak = 0
+
+    def _confirm_clear(self, stamp):
+        if stamp != self._last_stamp:
+            self._streak = 0
+            if self._obstacle_latched:
+                self._clear_streak += 1
+                if self._clear_streak >= 2:
+                    self._obstacle_latched = False
+                    self._clear_streak = 0
+            self._last_stamp = stamp
 
     def evaluate(self, snapshot):
         frame, age_ms, stamp = snapshot
@@ -94,17 +108,20 @@ class TofObstacle:
         }
         if frame is None:
             self._streak = 0
+            self._clear_streak = 0
             return result
         if age_ms is None or age_ms > self.stale_ms:
             result["state"] = "stale"
             result["reason"] = "stale_frame"
             self._streak = 0
+            self._clear_streak = 0
             return result
         distances, statuses = frame
         if len(distances) != 64 or len(statuses) != 64:
             result["state"] = "invalid"
             result["reason"] = "malformed_frame"
             self._streak = 0
+            self._clear_streak = 0
             return result
 
         def valid(i):
@@ -134,11 +151,13 @@ class TofObstacle:
             result["state"] = "invalid"
             result["reason"] = "insufficient_valid_zones"
             self._streak = 0
+            self._clear_streak = 0
             return result
         if result["center_valid"] < 8:
             result["state"] = "invalid"
             result["reason"] = "insufficient_center_coverage"
             self._streak = 0
+            self._clear_streak = 0
             return result
         result["corridor_mm"] = min(
             distances[r * 8 + c]
@@ -164,6 +183,14 @@ class TofObstacle:
                     unreferenced_near = True
                 continue
             floor = statistics.median(sides)
+            # A close object can fill the side zones and masquerade as floor.
+            if floor < self.min_floor_mm:
+                if any(
+                    valid(row * 8 + col) and distances[row * 8 + col] <= self.max_mm
+                    for col in range(2, 6)
+                ):
+                    unreferenced_near = True
+                continue
             floors.append(floor)
             for col in range(2, 6):
                 i = row * 8 + col
@@ -180,6 +207,7 @@ class TofObstacle:
             result["state"] = "invalid"
             result["reason"] = "unreferenced_near_return"
             self._streak = 0
+            self._clear_streak = 0
             return result
         if len(floors) < result["floor_rows_required"]:
             # Two referenced rows tolerate one missing lower floor row. Without
@@ -189,10 +217,11 @@ class TofObstacle:
                 for r in range(8)
                 for c in range(2, 6)
             ):
-                self._streak = 0
-                self._last_stamp = stamp
+                self._confirm_clear(stamp)
                 result["state"] = "ready"
-                result["reason"] = "distant_corridor"
+                result["obstacle"] = self._obstacle_latched
+                result["candidate"] = self._obstacle_latched
+                result["reason"] = "obstacle" if self._obstacle_latched else "distant_corridor"
             else:
                 result["state"] = "invalid"
                 result["reason"] = (
@@ -200,6 +229,7 @@ class TofObstacle:
                     else "incomplete_distant_corridor"
                 )
                 self._streak = 0
+                self._clear_streak = 0
             return result
 
         # Require adjacent zones, with status 6/9 contributing half a zone.
@@ -224,10 +254,18 @@ class TofObstacle:
                 result["cluster_zones"] = max(result["cluster_zones"], len(cluster))
                 distance = min(distances[r * 8 + c] for r, c in cluster)
                 result["nearest_mm"] = min(result["nearest_mm"] or distance, distance)
-        if stamp != self._last_stamp:
-            self._streak = self._streak + 1 if result["candidate"] else 0
-            self._last_stamp = stamp
-        result["obstacle"] = self._streak >= self.confirm_frames and result["candidate"]
+        if result["candidate"]:
+            if stamp != self._last_stamp:
+                self._streak += 1
+                self._clear_streak = 0
+                if self._streak >= self.confirm_frames:
+                    self._obstacle_latched = True
+                self._last_stamp = stamp
+        else:
+            self._confirm_clear(stamp)
+        result["obstacle"] = self._obstacle_latched
+        # The navigation controller gates forward motion on candidate.
+        result["candidate"] |= self._obstacle_latched
         result["state"] = "ready"
         result["reason"] = "obstacle" if result["obstacle"] else (
             "obstacle_candidate" if result["candidate"] else "clear"
