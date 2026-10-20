@@ -18,6 +18,7 @@ import csv
 import json
 import os
 import signal
+import statistics
 import subprocess
 import threading
 import time
@@ -120,15 +121,18 @@ def ensure_csv(csv_path, mode, fieldnames):
 
 
 class TofCoverageDiagnostics:
-    """Write only center-coverage transitions to an optional CSV."""
+    """Write center-coverage transitions and optionally bounded frame samples."""
 
     FIELDS = (
-        "event", "mono_ms", "episode", "stamp", "age_ms", "tof_state",
-        "tof_reason", "valid_zones", "center_valid", "cmd_t", "cmd_r",
-        "mode", "center_zones", "uart_command",
+        "event", "observed_unix_ms", "mono_ms", "episode", "stamp", "age_ms",
+        "tof_state", "tof_reason", "valid_zones", "center_valid", "center_near",
+        "center_missing", "floor_rows_valid", "floor_rows_mask",
+        "floor_reference_mask", "center_near_rows_mask", "center_missing_rows_mask",
+        "cmd_t", "cmd_r", "mode", "distances_mm", "statuses", "valid",
+        "uart_command",
     )
 
-    def __init__(self, writer, csv_file):
+    def __init__(self, writer, csv_file, sample_limit=0, min_floor_mm=250):
         self.writer = writer
         self.csv_file = csv_file
         self.lock = threading.Lock()
@@ -137,25 +141,46 @@ class TofCoverageDiagnostics:
         self.awaiting_recovery = False
         self.episode = 0
         self.pending_uart = None
+        self.sample_limit = sample_limit
+        self.samples_written = 0
+        self.last_sample_stamp = None
+        self.min_floor_mm = min_floor_mm
         self.enabled = True
 
-    def _record(self, event, snapshot, info, throttle, turn, mode, mono_ms):
+    def _record(self, event, snapshot, info, throttle, turn, mode, mono_ms,
+                observed_unix_ms):
         frame, age_ms, stamp = snapshot
-        zones = ""
+        distances_json = statuses_json = valid_json = ""
+        floor_reference_mask = None
         if frame is not None and len(frame[0]) == len(frame[1]) == 64:
             distances, statuses = frame
             # Keep this predicate identical to TofObstacle.evaluate().
-            zones = json.dumps([
-                [i, statuses[i], distances[i],
-                 int(statuses[i] in (5, 6, 9) and 30 <= distances[i] <= 4000)]
-                for row in range(8) for i in range(row * 8 + 2, row * 8 + 6)
-            ], separators=(",", ":"))
+            valid = [int(statuses[i] in (5, 6, 9) and 30 <= distances[i] <= 4000)
+                     for i in range(64)]
+            distances_json = json.dumps(distances, separators=(",", ":"))
+            statuses_json = json.dumps(statuses, separators=(",", ":"))
+            valid_json = json.dumps(valid, separators=(",", ":"))
+            floor_reference_mask = 0
+            for row in range(8):
+                sides = [distances[row * 8 + col] for col in (0, 1, 6, 7)
+                         if valid[row * 8 + col]]
+                if len(sides) >= 2 and statistics.median(sides) >= self.min_floor_mm:
+                    floor_reference_mask |= 1 << row
         row = {
-            "event": event, "mono_ms": mono_ms, "episode": self.episode,
+            "event": event, "observed_unix_ms": observed_unix_ms,
+            "mono_ms": mono_ms, "episode": self.episode,
             "stamp": stamp, "age_ms": age_ms, "tof_state": info.get("state"),
             "tof_reason": info.get("reason"), "valid_zones": info.get("valid_zones"),
             "center_valid": info.get("center_valid"), "cmd_t": throttle,
-            "cmd_r": turn, "mode": mode, "center_zones": zones,
+            "center_near": info.get("center_near"),
+            "center_missing": info.get("center_missing"),
+            "floor_rows_valid": info.get("floor_rows_valid"),
+            "floor_rows_mask": info.get("floor_rows_mask"),
+            "floor_reference_mask": floor_reference_mask,
+            "center_near_rows_mask": info.get("center_near_rows_mask"),
+            "center_missing_rows_mask": info.get("center_missing_rows_mask"),
+            "cmd_r": turn, "mode": mode, "distances_mm": distances_json,
+            "statuses": statuses_json, "valid": valid_json,
         }
         try:
             self.writer.writerow(row)
@@ -171,23 +196,35 @@ class TofCoverageDiagnostics:
         reason = info.get("reason")
         frame, _, stamp = snapshot
         mono_ms = int(time.monotonic() * 1000)
+        observed_unix_ms = int(time.time() * 1000)
         with self.lock:
             if reason == "insufficient_center_coverage" and self.last_reason != reason:
                 self.episode += 1
                 if self.previous_frame is not None and self.previous_frame[0][2] != stamp:
                     previous = self.previous_frame
                     self._record("before", *previous)
-                row = self._record("coverage_invalid", snapshot, info, throttle, turn, mode, mono_ms)
+                row = self._record("coverage_invalid", snapshot, info, throttle, turn,
+                                   mode, mono_ms, observed_unix_ms)
                 self.pending_uart = row
                 self.awaiting_recovery = True
             elif self.awaiting_recovery and info.get("state") == "ready":
-                row = self._record("recovered", snapshot, info, throttle, turn, mode, mono_ms)
+                row = self._record("recovered", snapshot, info, throttle, turn,
+                                   mode, mono_ms, observed_unix_ms)
                 self.pending_uart = row
                 self.awaiting_recovery = False
             self.last_reason = reason
             if frame is not None and len(frame[0]) == len(frame[1]) == 64:
+                if (self.samples_written < self.sample_limit
+                        and stamp != self.last_sample_stamp):
+                    if self._record("sample", snapshot, info, throttle, turn, mode,
+                                    mono_ms, observed_unix_ms) is not None:
+                        self.samples_written += 1
+                        self.last_sample_stamp = stamp
                 if self.previous_frame is None or self.previous_frame[0][2] != stamp:
-                    self.previous_frame = (snapshot, info, throttle, turn, mode, mono_ms)
+                    # Preserve the observed frame even if a caller reuses its lists.
+                    saved_frame = (frame[0].copy(), frame[1].copy())
+                    self.previous_frame = ((saved_frame, snapshot[1], stamp), info.copy(),
+                                           throttle, turn, mode, mono_ms, observed_unix_ms)
 
     def uart_sent(self, command):
         if not self.enabled:
@@ -195,7 +232,8 @@ class TofCoverageDiagnostics:
         with self.lock:
             if self.pending_uart is None:
                 return
-            row = {key: value for key, value in self.pending_uart.items() if key != "center_zones"}
+            row = {key: value for key, value in self.pending_uart.items()
+                   if key not in ("distances_mm", "statuses", "valid")}
             row["event"] = "uart_sent"
             row["mono_ms"] = int(time.monotonic() * 1000)
             row["uart_command"] = command.decode("ascii").strip()
@@ -574,6 +612,8 @@ def main():
     ap.add_argument("--csv-mode", default="append", choices=["append", "overwrite"])
     ap.add_argument("--tof-diag-csv", default=None,
                     help="Optional transition-only ToF diagnostic CSV path")
+    ap.add_argument("--tof-diag-samples", type=int, default=0,
+                    help="Also record at most this many distinct observed ToF frames")
 
     # UART to ESP32
     ap.add_argument("--uart-enable", action="store_true")
@@ -619,6 +659,8 @@ def main():
         ap.error("--tof-enable requires --uart-enable")
     if args.tof_diag_csv and not args.tof_enable:
         ap.error("--tof-diag-csv requires --tof-enable")
+    if args.tof_diag_samples < 0 or (args.tof_diag_samples and not args.tof_diag_csv):
+        ap.error("--tof-diag-samples requires --tof-diag-csv and a nonnegative count")
     if (args.tof_max_mm <= 0 or args.tof_floor_margin_mm < 0
             or args.tof_bottom_margin_mm < 0 or args.tof_min_zones < 2
             or args.tof_confirm_frames < 1 or args.tof_stale_ms <= 0
@@ -666,7 +708,9 @@ def main():
     if args.tof_diag_csv:
         tof_diag_file, tof_diag_writer = ensure_csv(
             args.tof_diag_csv, args.csv_mode, TofCoverageDiagnostics.FIELDS)
-        tof_diagnostics = TofCoverageDiagnostics(tof_diag_writer, tof_diag_file)
+        tof_diagnostics = TofCoverageDiagnostics(
+            tof_diag_writer, tof_diag_file, sample_limit=args.tof_diag_samples,
+            min_floor_mm=detector.min_floor_mm)
 
     hold = NavHold(
         hold_ms=args.hold_ms,

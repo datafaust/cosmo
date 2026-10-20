@@ -226,14 +226,91 @@ python archive/navigation/navigation_prototype.py --uart-enable --tof-enable \
 ```
 
 For a short center-coverage investigation, add
-`--tof-diag-csv nav_logs/tof_coverage_events.csv`. This optional CSV records the
-last observed sensor frame before each `insufficient_center_coverage` transition,
+`--tof-diag-csv nav_logs/tof_diag/drive.csv`. This optional CSV records the last
+observed sensor frame before each `insufficient_center_coverage` transition,
 the invalid frame, and the first ready frame afterward, even between decimated
-vision decisions. Each sensor row includes the 32 center zones as JSON entries
-`[zone_index, status, distance_mm, accepted]`; `uart_sent` rows record the first
-full UART write observed after each transition. A very brief transition can
-recover before the next write, leaving no `uart_sent` row for the invalid state.
-The regular navigation CSV and motor behavior are unchanged.
+vision decisions. Add `--tof-diag-samples 20` to capture at most 20 distinct
+observed frames as `sample` rows for comparison. Without this option, normal
+frames are not logged. `uart_sent` rows record the first full UART write observed
+after each transition; a brief transition can recover before the next write.
+The regular navigation CSV and motor behavior are unchanged. Use a new file or
+`--csv-mode overwrite` because the diagnostic CSV header has changed.
+
+Each sensor row stores three compact JSON arrays of exactly 64 entries:
+`distances_mm`, `statuses`, and `valid` (0 or 1). The raw arrays preserve the
+UART values, including invalid statuses and their distances. `valid` uses the
+existing accepted statuses 5, 6, 9 and distance range 30–4000 mm. Index
+`row * 8 + column` is the sensor's UART array order, with rows and columns
+numbered 0–7. Columns 0, 1, 6, 7 are side floor-reference zones; columns
+2–5 are the forward corridor. The current mounting assumes row 7 points most
+toward the floor. Record the actual sensor orientation and approximate pitch
+with each capture; the code does not establish physical left/right orientation.
+`stamp` is the ESP32 millisecond frame ID; `observed_unix_ms` is the Pi wall
+clock when that frame was observed; `mono_ms` is the Pi monotonic event time.
+`age_ms` is frame age at observation. `floor_rows_mask` means at least two valid
+side returns; `floor_reference_mask` additionally requires their median to be
+at least 250 mm. Bit 0 represents row 0. `uart_sent` rows omit the raw arrays
+and keep the associated transition's observation timestamp.
+
+Example decoded `sample` row (the arrays are flat in the CSV; the line breaks
+below show sensor rows). A status 255 distance remains the received value:
+
+```text
+event=sample stamp=1234 tof_state=ready tof_reason=clear
+valid_zones=63 center_valid=32 floor_rows_mask=255 floor_reference_mask=255
+distances_mm=[[65535,1100,1100,1100,1100,1100,1100,1100],
+              [950,950,950,950,950,950,950,950],
+              [800,800,800,800,800,800,800,800],
+              [650,650,650,650,650,650,650,650],
+              [510,510,510,510,510,510,510,510],
+              [400,400,400,400,400,400,400,400],
+              [310,310,310,310,310,310,310,310],
+              [260,260,260,260,260,260,260,260]]
+statuses=[[255,5,5,5,5,5,5,5],
+          [5,5,5,5,5,5,5,5], [5,5,5,5,5,5,5,5],
+          [5,5,5,5,5,5,5,5], [5,5,5,5,5,5,5,5],
+          [5,5,5,5,5,5,5,5], [5,5,5,5,5,5,5,5],
+          [5,5,5,5,5,5,5,5]]
+valid=[[0,1,1,1,1,1,1,1],
+       [1,1,1,1,1,1,1,1], [1,1,1,1,1,1,1,1],
+       [1,1,1,1,1,1,1,1], [1,1,1,1,1,1,1,1],
+       [1,1,1,1,1,1,1,1], [1,1,1,1,1,1,1,1],
+       [1,1,1,1,1,1,1,1]]
+```
+
+For stationary, read-only captures, stop the navigation process first. The
+following commands open the Pi UART for reading and send no motor commands or
+STOP. Keep the robot stationary, move the obstacle into the field of view, and
+run one command per condition from `/home/cosmo/cosmo/services/cosmo-vision`:
+
+```bash
+mkdir -p nav_logs/tof_diag
+python archive/navigation/capture_tof_frames.py --tof-diag-csv nav_logs/tof_diag/clear_floor_1.csv --samples 20 --duration-seconds 15
+python archive/navigation/capture_tof_frames.py --tof-diag-csv nav_logs/tof_diag/clear_floor_2.csv --samples 20 --duration-seconds 15
+python archive/navigation/capture_tof_frames.py --tof-diag-csv nav_logs/tof_diag/small_bottom_obstacle.csv --samples 20 --duration-seconds 15
+python archive/navigation/capture_tof_frames.py --tof-diag-csv nav_logs/tof_diag/large_obstacle.csv --samples 20 --duration-seconds 15
+python archive/navigation/capture_tof_frames.py --tof-diag-csv nav_logs/tof_diag/ambiguous_close.csv --samples 20 --duration-seconds 15
+```
+
+Skip the second surface or ambiguous scene if unavailable. Note the surface,
+obstacle position, sensor orientation, and approximate pitch alongside each
+filename. For the small obstacle, verify it appears in row 7 in the captured
+array. The stationary script uses the current classifier for labels but does
+not run navigation. To capture coverage transitions during an actual drive,
+use this separate motors-enabled command in a controlled area:
+
+```bash
+python archive/navigation/navigation_prototype.py --uart-enable --tof-enable \
+  --csv nav_logs/tof_diag/nav.csv --csv-mode overwrite \
+  --tof-diag-csv nav_logs/tof_diag/drive.csv --tof-diag-samples 20 \
+  --run-seconds 60
+```
+
+For offline replay, load `distances_mm` and `statuses` with `json.loads` and
+call `TofObstacle().evaluate(((distances, statuses), 0, int(stamp)))` in frame
+order. Compare the current result with a future candidate classifier on the
+same recorded frames, checking side floor references, center geometry, and
+near returns before considering any coverage exception.
 
 `--tof-max-mm` (350) limits the detection range. `--tof-floor-margin-mm` (80)
 requires a central zone to be closer than the same row's side floor estimate;
