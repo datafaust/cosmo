@@ -87,7 +87,7 @@ class TofObstacle:
             "center_near": 0,
             "center_missing": 32,
             "floor_rows_valid": 0,
-            "floor_rows_required": 5,
+            "floor_rows_required": 2,
             "floor_rows_mask": 0,
             "center_near_rows_mask": 0,
             "center_missing_rows_mask": 0,
@@ -182,9 +182,8 @@ class TofObstacle:
             self._streak = 0
             return result
         if len(floors) < result["floor_rows_required"]:
-            # A floor reference is only needed to judge nearby returns. With
-            # every central zone valid and beyond detection range, the corridor
-            # is clear even when the sensor cannot see the floor at its sides.
+            # Two referenced rows tolerate one missing lower floor row. Without
+            # them, only a fully measured distant corridor is clear.
             if all(
                 valid(r * 8 + c) and distances[r * 8 + c] > self.max_mm
                 for r in range(8)
