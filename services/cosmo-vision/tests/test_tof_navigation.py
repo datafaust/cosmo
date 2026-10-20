@@ -23,6 +23,47 @@ def reading(distances, statuses, stamp):
     return (distances, statuses), 0, stamp
 
 
+def lower_floor_frame():
+    # Side returns occur only in rows 6 and 7; distant center returns can be weak.
+    distances = [1150] * 64
+    statuses = [5 if col in range(2, 6) else 0 for row in range(8) for col in range(8)]
+    for row, distance in ((6, 300), (7, 290)):
+        for col in range(8):
+            distances[row * 8 + col] = distance
+            statuses[row * 8 + col] = 5 if col % 2 else 9
+    return distances, statuses
+
+
+def test_lower_row_floor_reports_exact_coverage_without_claiming_clear():
+    distances, statuses = lower_floor_frame()
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["state"] == "invalid"
+    assert info["reason"] == "insufficient_floor_coverage"
+    assert info["floor_rows_valid"] == 2
+    assert info["floor_rows_required"] == 5
+    assert info["floor_rows_mask"] == 0b11000000
+    assert info["floor_mm"] == 290
+    assert info["corridor_mm"] == 290
+    assert info["center_valid"] == 32
+    assert info["center_near"] == 8
+    assert info["center_missing"] == 0
+    assert not info["obstacle"]
+
+
+def test_partial_floor_and_missing_center_return_have_distinct_diagnostics():
+    distances, statuses = lower_floor_frame()
+    statuses[2 * 8 + 3] = 0
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["reason"] == "insufficient_floor_coverage"
+    assert info["center_valid"] == 31
+    assert info["center_missing_rows_mask"] == 1 << 2
+    assert info["floor_mm"] == 290
+    statuses[7 * 8 + 3] = 0
+    info = TofObstacle().evaluate(reading(distances, statuses, 2))
+    assert info["center_near"] == 7
+    assert info["center_missing"] == 2
+
+
 def test_clear_floor_including_close_bottom_row():
     detector = TofObstacle()
     distances, statuses = floor_frame()
@@ -43,11 +84,13 @@ def test_clear_floor_including_close_bottom_row():
 
 def test_clear_corridor_without_floor_reference_permits_forward():
     distances = [1150] * 64
-    statuses = [0 if col in (0, 1, 6, 7) else 5 for row in range(8) for col in range(8)]
+    statuses = [0 if col in (0, 1, 6, 7) else (5, 6, 9)[row % 3]
+                for row in range(8) for col in range(8)]
     info = TofObstacle().evaluate(reading(distances, statuses, 1))
     assert info["state"] == "ready"
     assert info["floor_mm"] is None
     assert info["corridor_mm"] == 1150
+    assert info["reason"] == "distant_corridor"
     assert not info["candidate"] and not info["obstacle"]
     metrics = {
         "status": "ok",
@@ -66,10 +109,15 @@ def test_floorless_corridor_requires_valid_far_return_in_every_central_zone():
     distances = [1150] * 64
     statuses = [0 if col in (0, 1, 6, 7) else 5 for row in range(8) for col in range(8)]
     statuses[3 * 8 + 3] = 0
-    assert TofObstacle().evaluate(reading(distances, statuses, 1))["state"] == "invalid"
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["state"] == "invalid"
+    assert info["reason"] == "incomplete_distant_corridor"
+    assert info["center_missing"] == 1
     statuses[3 * 8 + 3] = 5
     distances[3 * 8 + 3] = 300
-    assert TofObstacle().evaluate(reading(distances, statuses, 1))["state"] == "invalid"
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["state"] == "invalid"
+    assert info["reason"] == "unreferenced_near_return"
 
 
 @pytest.mark.parametrize(
@@ -120,7 +168,11 @@ def test_near_return_without_floor_reference_is_invalid():
     for col in (0, 1, 6, 7):
         statuses[7 * 8 + col] = 0
     distances[7 * 8 + 3] = 180
-    assert TofObstacle().evaluate(reading(distances, statuses, 1))["state"] == "invalid"
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["state"] == "invalid"
+    assert info["reason"] == "unreferenced_near_return"
+    assert info["floor_rows_valid"] == 7
+    assert info["center_near_rows_mask"] & (1 << 7)
 
 
 @pytest.mark.parametrize(
@@ -134,6 +186,9 @@ def test_near_return_without_floor_reference_is_invalid():
 def test_missing_stale_invalid_inhibit_forward_without_escape(snapshot, state):
     info = TofObstacle().evaluate(snapshot)
     assert info["state"] == state
+    assert info["reason"] in (
+        "missing_frame", "stale_frame", "insufficient_valid_zones"
+    )
     metrics = {
         "status": "ok",
         "best_open": 0.8,
@@ -160,6 +215,21 @@ def test_uart_frame_parser_and_malformed_frame():
     with pytest.raises(ValueError):
         latest.update_line("TOF,124,broken,frame")
     assert TofObstacle().evaluate(latest.snapshot())["state"] == "invalid"
+    assert TofObstacle().evaluate(latest.snapshot())["reason"] == "malformed_frame"
+
+
+def test_uart_grid_keeps_distance_and_status_at_the_same_row_column():
+    distances = [500 + i for i in range(64)]
+    statuses = [5 if i in (0, 7, 56, 63) else 9 if i == 7 * 8 + 3 else 0
+                for i in range(64)]
+    line = "TOF,123," + "".join(f"{d:04X}" for d in distances) + "," + "".join(
+        f"{s:02X}" for s in statuses
+    )
+    _, decoded_distances, decoded_statuses = parse_tof_line(line)
+    for row, col in ((0, 0), (0, 7), (7, 0), (7, 7), (7, 3)):
+        index = row * 8 + col
+        assert decoded_distances[index] == distances[index]
+        assert decoded_statuses[index] == statuses[index]
 
 
 def test_camera_decision_and_turn_still_work():

@@ -74,6 +74,7 @@ class TofObstacle:
         frame, age_ms, stamp = snapshot
         result = {
             "state": "unavailable",
+            "reason": "missing_frame",
             "age_ms": age_ms,
             "obstacle": False,
             "candidate": False,
@@ -81,29 +82,62 @@ class TofObstacle:
             "corridor_mm": None,
             "floor_mm": None,
             "cluster_zones": 0,
+            "valid_zones": 0,
+            "center_valid": 0,
+            "center_near": 0,
+            "center_missing": 32,
+            "floor_rows_valid": 0,
+            "floor_rows_required": 5,
+            "floor_rows_mask": 0,
+            "center_near_rows_mask": 0,
+            "center_missing_rows_mask": 0,
         }
         if frame is None:
             self._streak = 0
             return result
         if age_ms is None or age_ms > self.stale_ms:
             result["state"] = "stale"
+            result["reason"] = "stale_frame"
             self._streak = 0
             return result
         distances, statuses = frame
         if len(distances) != 64 or len(statuses) != 64:
             result["state"] = "invalid"
+            result["reason"] = "malformed_frame"
             self._streak = 0
             return result
 
         def valid(i):
             return statuses[i] in (5, 6, 9) and 30 <= distances[i] <= 4000
 
-        if sum(valid(i) for i in range(64)) < self.min_valid_zones:
+        valid_zones = [valid(i) for i in range(64)]
+        result["valid_zones"] = sum(valid_zones)
+        center = [r * 8 + c for r in range(8) for c in range(2, 6)]
+        result["center_valid"] = sum(valid_zones[i] for i in center)
+        result["center_missing"] = 32 - result["center_valid"]
+        result["center_near"] = sum(
+            valid_zones[i] and distances[i] <= self.max_mm for i in center
+        )
+        for row in range(8):
+            if any(valid_zones[row * 8 + col] and distances[row * 8 + col] <= self.max_mm
+                   for col in range(2, 6)):
+                result["center_near_rows_mask"] |= 1 << row
+            if any(not valid_zones[row * 8 + col] for col in range(2, 6)):
+                result["center_missing_rows_mask"] |= 1 << row
+            if sum(valid_zones[row * 8 + col] for col in (0, 1, 6, 7)) >= 2:
+                result["floor_rows_mask"] |= 1 << row
+        result["floor_rows_valid"] = sum(
+            bool(result["floor_rows_mask"] & (1 << row)) for row in range(8)
+        )
+
+        if result["valid_zones"] < self.min_valid_zones:
             result["state"] = "invalid"
+            result["reason"] = "insufficient_valid_zones"
             self._streak = 0
             return result
-        if sum(valid(r * 8 + c) for r in range(8) for c in range(2, 6)) < 8:
+        if result["center_valid"] < 8:
             result["state"] = "invalid"
+            result["reason"] = "insufficient_center_coverage"
             self._streak = 0
             return result
         result["corridor_mm"] = min(
@@ -117,6 +151,7 @@ class TofObstacle:
         # remains eligible; its smaller margin allows a low cube to stand out.
         cells = set()
         floors = []
+        unreferenced_near = False
         for row in range(8):
             sides = [
                 distances[row * 8 + col] for col in (0, 1, 6, 7) if valid(row * 8 + col)
@@ -126,9 +161,7 @@ class TofObstacle:
                     valid(row * 8 + col) and distances[row * 8 + col] <= self.max_mm
                     for col in range(2, 6)
                 ):
-                    result["state"] = "invalid"
-                    self._streak = 0
-                    return result
+                    unreferenced_near = True
                 continue
             floor = statistics.median(sides)
             floors.append(floor)
@@ -143,7 +176,12 @@ class TofObstacle:
                     cells.add((row, col))
 
         result["floor_mm"] = min(floors) if floors else None
-        if len(floors) < 5:
+        if unreferenced_near:
+            result["state"] = "invalid"
+            result["reason"] = "unreferenced_near_return"
+            self._streak = 0
+            return result
+        if len(floors) < result["floor_rows_required"]:
             # A floor reference is only needed to judge nearby returns. With
             # every central zone valid and beyond detection range, the corridor
             # is clear even when the sensor cannot see the floor at its sides.
@@ -155,8 +193,13 @@ class TofObstacle:
                 self._streak = 0
                 self._last_stamp = stamp
                 result["state"] = "ready"
+                result["reason"] = "distant_corridor"
             else:
                 result["state"] = "invalid"
+                result["reason"] = (
+                    "insufficient_floor_coverage" if result["center_near"]
+                    else "incomplete_distant_corridor"
+                )
                 self._streak = 0
             return result
 
@@ -187,4 +230,7 @@ class TofObstacle:
             self._last_stamp = stamp
         result["obstacle"] = self._streak >= self.confirm_frames and result["candidate"]
         result["state"] = "ready"
+        result["reason"] = "obstacle" if result["obstacle"] else (
+            "obstacle_candidate" if result["candidate"] else "clear"
+        )
         return result
