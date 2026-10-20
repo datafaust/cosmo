@@ -225,6 +225,16 @@ python archive/navigation/navigation_prototype.py --uart-enable --tof-enable \
   --escape-enable --csv nav_logs/tof_frames.csv --csv-mode overwrite
 ```
 
+For a short center-coverage investigation, add
+`--tof-diag-csv nav_logs/tof_coverage_events.csv`. This optional CSV records the
+last observed sensor frame before each `insufficient_center_coverage` transition,
+the invalid frame, and the first ready frame afterward, even between decimated
+vision decisions. Each sensor row includes the 32 center zones as JSON entries
+`[zone_index, status, distance_mm, accepted]`; `uart_sent` rows record the first
+full UART write observed after each transition. A very brief transition can
+recover before the next write, leaving no `uart_sent` row for the invalid state.
+The regular navigation CSV and motor behavior are unchanged.
+
 `--tof-max-mm` (350) limits the detection range. `--tof-floor-margin-mm` (80)
 requires a central zone to be closer than the same row's side floor estimate;
 `--tof-bottom-margin-mm` (40) does the same for row 8, where a short obstacle
