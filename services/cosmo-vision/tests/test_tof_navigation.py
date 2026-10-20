@@ -31,6 +31,45 @@ def test_clear_floor_including_close_bottom_row():
         assert info["state"] == "ready"
         assert not info["candidate"]
         assert not info["obstacle"]
+    metrics = {
+        "status": "ok",
+        "best_open": 0.8,
+        "confidence": 0.0,
+        "turn_bias": 0.0,
+        "best_zone": "C",
+    }
+    assert NavControllerV1(tof_enable=True).update(metrics, tof=info)[0] > 0
+
+
+def test_clear_corridor_without_floor_reference_permits_forward():
+    distances = [1150] * 64
+    statuses = [0 if col in (0, 1, 6, 7) else 5 for row in range(8) for col in range(8)]
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["state"] == "ready"
+    assert info["floor_mm"] is None
+    assert info["corridor_mm"] == 1150
+    assert not info["candidate"] and not info["obstacle"]
+    metrics = {
+        "status": "ok",
+        "best_open": 0.98,
+        "confidence": 0.5,
+        "turn_bias": 0.0,
+        "best_zone": "C",
+    }
+    throttle, _, ctrl = NavControllerV1(tof_enable=True, base_fwd=0.35).update(
+        metrics, tof=info
+    )
+    assert throttle == 0.35 and ctrl["reason"] == "drive_turn"
+
+
+def test_floorless_corridor_requires_valid_far_return_in_every_central_zone():
+    distances = [1150] * 64
+    statuses = [0 if col in (0, 1, 6, 7) else 5 for row in range(8) for col in range(8)]
+    statuses[3 * 8 + 3] = 0
+    assert TofObstacle().evaluate(reading(distances, statuses, 1))["state"] == "invalid"
+    statuses[3 * 8 + 3] = 5
+    distances[3 * 8 + 3] = 300
+    assert TofObstacle().evaluate(reading(distances, statuses, 1))["state"] == "invalid"
 
 
 @pytest.mark.parametrize(
