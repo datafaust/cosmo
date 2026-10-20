@@ -39,6 +39,105 @@ def lower_floor_frame():
     return distances, statuses
 
 
+def seven_zone_floor_frame():
+    distances = [1150] * 64
+    statuses = [0] * 64
+    for row, floor in ((6, 400), (7, 300)):
+        for col in range(8):
+            distances[row * 8 + col] = floor
+            statuses[row * 8 + col] = 5
+    statuses[6 * 8 + 3] = 255
+    return distances, statuses
+
+
+@pytest.mark.parametrize("missing_col", range(2, 6))
+def test_seven_zone_floor_dropout_and_eight_zone_boundary(missing_col):
+    distances, statuses = seven_zone_floor_frame()
+    statuses[6 * 8 + 3] = 5
+    statuses[6 * 8 + missing_col] = 255
+    detector = TofObstacle()
+    seven = detector.evaluate(reading(distances, statuses, 1))
+    assert (seven["state"], seven["reason"], seven["center_valid"]) == (
+        "ready", "clear_seven_zone_floor", 7
+    )
+    assert not seven["candidate"] and not seven["obstacle"]
+    assert NavControllerV1(tof_enable=True).update(drive_metrics(), tof=seven)[0] > 0
+    statuses[6 * 8 + missing_col] = 5
+    eight = detector.evaluate(reading(distances, statuses, 2))
+    assert (eight["state"], eight["reason"], eight["center_valid"]) == (
+        "ready", "clear", 8
+    )
+
+
+@pytest.mark.parametrize("change", [
+    lambda d, s: s.__setitem__(6 * 8 + 2, 255),  # fewer than seven
+    lambda d, s: (s.__setitem__(7 * 8 + 2, 255), s.__setitem__(6 * 8 + 3, 5)),
+    lambda d, s: (s.__setitem__(6 * 8 + 2, 255), s.__setitem__(5 * 8 + 2, 5)),
+    lambda d, s: [s.__setitem__(6 * 8 + col, 0) for col in (0, 1, 6)],
+    lambda d, s: [s.__setitem__(7 * 8 + col, 0) for col in (0, 1, 6)],
+    lambda d, s: d.__setitem__(7 * 8 + 2, 390),  # not floor-like
+    lambda d, s: d.__setitem__(6 * 8 + 2, 300),  # reversed row gradient
+    lambda d, s: d.__setitem__(7 * 8 + 2, 245),  # isolated near evidence
+])
+def test_seven_zone_exception_rejects_missing_or_inconsistent_floor(change):
+    distances, statuses = seven_zone_floor_frame()
+    change(distances, statuses)
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["state"] == "invalid"
+    assert not info["candidate"]
+    assert NavControllerV1(tof_enable=True).update(drive_metrics(), tof=info)[0] == 0
+
+
+def test_seven_zone_bottom_obstacle_and_unreferenced_near_remain_blocked():
+    distances, statuses = seven_zone_floor_frame()
+    distances[7 * 8 + 3] = distances[7 * 8 + 4] = 190
+    candidate = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert candidate["state"] == "ready"
+    assert candidate["reason"] == "obstacle_candidate"
+    assert candidate["candidate"]
+    assert NavControllerV1(tof_enable=True).update(drive_metrics(), tof=candidate)[0] == 0
+
+    distances, statuses = seven_zone_floor_frame()
+    distances[5 * 8 + 3] = 180
+    statuses[5 * 8 + 3] = 5
+    statuses[6 * 8 + 2] = 255  # four in row 7, two in row 6, one in row 5
+    unreferenced = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert unreferenced["reason"] == "unreferenced_near_return"
+    assert unreferenced["state"] == "invalid"
+
+
+def test_broad_obstacle_matching_side_returns_remains_known_limitation():
+    # A broad object at 300 mm can still supply its own apparent floor reference.
+    distances = [300] * 64
+    info = TofObstacle().evaluate(reading(distances, [5] * 64, 1))
+    assert info["center_valid"] == 32
+    assert info["state"] == "ready" and info["reason"] == "clear"
+
+
+@pytest.mark.parametrize("snapshot", [
+    (None, None, None),
+    (([0] * 64, [0] * 64), 501, 1),
+    (([], []), 0, 1),
+])
+def test_seven_zone_exception_never_applies_to_unusable_frames(snapshot):
+    assert TofObstacle().evaluate(snapshot)["state"] != "ready"
+
+
+def test_seven_zone_acceptance_appears_in_existing_diagnostic_reason(tmp_path):
+    path = tmp_path / "seven.csv"
+    csv_file, writer = nav.ensure_csv(str(path), "overwrite", nav.TofCoverageDiagnostics.FIELDS)
+    diagnostics = nav.TofCoverageDiagnostics(writer, csv_file, sample_limit=1)
+    distances, statuses = seven_zone_floor_frame()
+    snapshot = reading(distances, statuses, 1)
+    diagnostics.observe(snapshot, TofObstacle().evaluate(snapshot), 0.14, 0.0, "drive")
+    csv_file.close()
+    with path.open(newline="") as handle:
+        row = next(csv.DictReader(handle))
+    assert row["event"] == "sample"
+    assert row["center_valid"] == "7"
+    assert row["tof_reason"] == "clear_seven_zone_floor"
+
+
 def test_two_lower_floor_rows_permit_clear_with_valid_center():
     distances, statuses = lower_floor_frame()
     info = TofObstacle().evaluate(reading(distances, statuses, 1))

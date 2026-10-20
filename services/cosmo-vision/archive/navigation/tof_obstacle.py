@@ -153,7 +153,7 @@ class TofObstacle:
             self._streak = 0
             self._clear_streak = 0
             return result
-        if result["center_valid"] < 8:
+        if result["center_valid"] < 7:
             result["state"] = "invalid"
             result["reason"] = "insufficient_center_coverage"
             self._streak = 0
@@ -170,6 +170,7 @@ class TofObstacle:
         # remains eligible; its smaller margin allows a low cube to stand out.
         cells = set()
         floors = []
+        row_floors = {}
         unreferenced_near = False
         for row in range(8):
             sides = [
@@ -192,6 +193,7 @@ class TofObstacle:
                     unreferenced_near = True
                 continue
             floors.append(floor)
+            row_floors[row] = floor
             for col in range(2, 6):
                 i = row * 8 + col
                 margin = self.bottom_margin_mm if row == 7 else self.floor_margin_mm
@@ -209,6 +211,29 @@ class TofObstacle:
             self._streak = 0
             self._clear_streak = 0
             return result
+        seven_center = result["center_valid"] == 7
+        if seven_center:
+            # The one missing center return must be in row 6, directly above a
+            # complete bottom row. Both rows need independent side references.
+            lower_floor = (
+                all(valid_zones[7 * 8 + col] for col in range(2, 6))
+                and sum(valid_zones[6 * 8 + col] for col in range(2, 6)) == 3
+                and 6 in row_floors and 7 in row_floors
+                and row_floors[6] > row_floors[7]
+                and all(
+                    abs(distances[row * 8 + col] - row_floors[row])
+                    <= (self.bottom_margin_mm if row == 7 else self.floor_margin_mm)
+                    for row in (6, 7) for col in range(2, 6)
+                    if valid_zones[row * 8 + col]
+                )
+                and all(
+                    distances[6 * 8 + col] > distances[7 * 8 + col]
+                    for col in range(2, 6) if valid_zones[6 * 8 + col]
+                )
+            )
+        else:
+            lower_floor = False
+        near_cells = bool(cells)
         if len(floors) < result["floor_rows_required"]:
             # Two referenced rows tolerate one missing lower floor row. Without
             # them, only a fully measured distant corridor is clear.
@@ -254,6 +279,12 @@ class TofObstacle:
                 result["cluster_zones"] = max(result["cluster_zones"], len(cluster))
                 distance = min(distances[r * 8 + c] for r, c in cluster)
                 result["nearest_mm"] = min(result["nearest_mm"] or distance, distance)
+        if seven_center and not result["candidate"] and (not lower_floor or near_cells):
+            result["state"] = "invalid"
+            result["reason"] = "insufficient_center_coverage"
+            self._streak = 0
+            self._clear_streak = 0
+            return result
         if result["candidate"]:
             if stamp != self._last_stamp:
                 self._streak += 1
@@ -268,6 +299,8 @@ class TofObstacle:
         result["candidate"] |= self._obstacle_latched
         result["state"] = "ready"
         result["reason"] = "obstacle" if result["obstacle"] else (
-            "obstacle_candidate" if result["candidate"] else "clear"
+            "obstacle_candidate" if result["candidate"] else (
+                "clear_seven_zone_floor" if seven_center else "clear"
+            )
         )
         return result

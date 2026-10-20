@@ -220,6 +220,18 @@ unreferenced for 500 ms, can trigger the short escape sequence when escape is
 enabled. Missing data does not trigger reverse. This Pi check is not an
 independent hardware collision safeguard. The feature is disabled by default.
 
+Ordinary frames still need 12 valid zones overall and eight valid center zones.
+A frame with exactly seven valid center zones can report
+`clear_seven_zone_floor` when row 7 has all four center returns, row 6 has three,
+both rows have usable side-floor references, and their center distances agree
+with those references within the existing floor margins. Row 6 must be farther
+than row 7 in its side reference and each measured matching center column.
+Any unexplained near return or detected obstacle prevents clear classification.
+This assumes the current approximately 110 mm sensor mounting and row-7-down
+orientation; it has not been calibrated for other heights, tilts, or floors.
+A broad obstacle that occupies the side reference zones can still look like
+floor and classify as clear. This remains a known limitation.
+
 ```bash
 python archive/navigation/navigation_prototype.py --uart-enable --tof-enable \
   --escape-enable --csv nav_logs/tof_frames.csv --csv-mode overwrite
