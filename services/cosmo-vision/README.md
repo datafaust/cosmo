@@ -215,8 +215,9 @@ python -m cosmo_vision.main
 The prototype keeps its camera floor and edge decisions. With `--tof-enable`,
 it reads full 8×8 VL53L5CX frames over the existing ESP32 UART connection.
 Forward motion stops on a candidate obstacle or when frames are unavailable,
-stale, or invalid. Only a confirmed obstacle can trigger the short escape
-sequence; missing data does not trigger reverse. This Pi check is not an
+stale, or invalid. A confirmed obstacle, or a credible nearby return that stays
+unreferenced for 500 ms, can trigger the short escape sequence when escape is
+enabled. Missing data does not trigger reverse. This Pi check is not an
 independent hardware collision safeguard. The feature is disabled by default.
 
 ```bash
