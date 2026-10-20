@@ -15,6 +15,7 @@ Endpoints:
 
 import argparse
 import csv
+import json
 import os
 import signal
 import subprocess
@@ -118,6 +119,94 @@ def ensure_csv(csv_path, mode, fieldnames):
     return f, w
 
 
+class TofCoverageDiagnostics:
+    """Write only center-coverage transitions to an optional CSV."""
+
+    FIELDS = (
+        "event", "mono_ms", "episode", "stamp", "age_ms", "tof_state",
+        "tof_reason", "valid_zones", "center_valid", "cmd_t", "cmd_r",
+        "mode", "center_zones", "uart_command",
+    )
+
+    def __init__(self, writer, csv_file):
+        self.writer = writer
+        self.csv_file = csv_file
+        self.lock = threading.Lock()
+        self.previous_frame = None
+        self.last_reason = None
+        self.awaiting_recovery = False
+        self.episode = 0
+        self.pending_uart = None
+        self.enabled = True
+
+    def _record(self, event, snapshot, info, throttle, turn, mode, mono_ms):
+        frame, age_ms, stamp = snapshot
+        zones = ""
+        if frame is not None and len(frame[0]) == len(frame[1]) == 64:
+            distances, statuses = frame
+            # Keep this predicate identical to TofObstacle.evaluate().
+            zones = json.dumps([
+                [i, statuses[i], distances[i],
+                 int(statuses[i] in (5, 6, 9) and 30 <= distances[i] <= 4000)]
+                for row in range(8) for i in range(row * 8 + 2, row * 8 + 6)
+            ], separators=(",", ":"))
+        row = {
+            "event": event, "mono_ms": mono_ms, "episode": self.episode,
+            "stamp": stamp, "age_ms": age_ms, "tof_state": info.get("state"),
+            "tof_reason": info.get("reason"), "valid_zones": info.get("valid_zones"),
+            "center_valid": info.get("center_valid"), "cmd_t": throttle,
+            "cmd_r": turn, "mode": mode, "center_zones": zones,
+        }
+        try:
+            self.writer.writerow(row)
+            self.csv_file.flush()
+        except (OSError, ValueError, csv.Error):
+            self.enabled = False
+            return None
+        return row
+
+    def observe(self, snapshot, info, throttle, turn, mode):
+        if not self.enabled:
+            return
+        reason = info.get("reason")
+        frame, _, stamp = snapshot
+        mono_ms = int(time.monotonic() * 1000)
+        with self.lock:
+            if reason == "insufficient_center_coverage" and self.last_reason != reason:
+                self.episode += 1
+                if self.previous_frame is not None and self.previous_frame[0][2] != stamp:
+                    previous = self.previous_frame
+                    self._record("before", *previous)
+                row = self._record("coverage_invalid", snapshot, info, throttle, turn, mode, mono_ms)
+                self.pending_uart = row
+                self.awaiting_recovery = True
+            elif self.awaiting_recovery and info.get("state") == "ready":
+                row = self._record("recovered", snapshot, info, throttle, turn, mode, mono_ms)
+                self.pending_uart = row
+                self.awaiting_recovery = False
+            self.last_reason = reason
+            if frame is not None and len(frame[0]) == len(frame[1]) == 64:
+                if self.previous_frame is None or self.previous_frame[0][2] != stamp:
+                    self.previous_frame = (snapshot, info, throttle, turn, mode, mono_ms)
+
+    def uart_sent(self, command):
+        if not self.enabled:
+            return
+        with self.lock:
+            if self.pending_uart is None:
+                return
+            row = {key: value for key, value in self.pending_uart.items() if key != "center_zones"}
+            row["event"] = "uart_sent"
+            row["mono_ms"] = int(time.monotonic() * 1000)
+            row["uart_command"] = command.decode("ascii").strip()
+            try:
+                self.writer.writerow(row)
+                self.csv_file.flush()
+            except (OSError, ValueError, csv.Error):
+                self.enabled = False
+            self.pending_uart = None
+
+
 def draw_overlay(frame, metrics, ctrl_info, tof_info, jpeg_quality):
     h, w = frame.shape[:2]
 
@@ -212,7 +301,7 @@ def draw_overlay(frame, metrics, ctrl_info, tof_info, jpeg_quality):
     return out.tobytes() if ok else None
 
 
-def start_uart_threads(args, latest_cmd, latest_tof, stop):
+def start_uart_threads(args, latest_cmd, latest_tof, stop, tof_diagnostics=None):
     if not args.uart_enable:
         return None, None, None
 
@@ -248,9 +337,12 @@ def start_uart_threads(args, latest_cmd, latest_tof, stop):
         period = 1.0 / max(1.0, float(args.uart_hz))
         while not stop.is_set():
             try:
-                ser.write(uart_command(latest_cmd, args.cmd_stale_ms))
+                command = uart_command(latest_cmd, args.cmd_stale_ms)
+                written = ser.write(command)
             except Exception:
                 break
+            if tof_diagnostics is not None and written == len(command):
+                tof_diagnostics.uart_sent(command)
             time.sleep(period)
 
         try:
@@ -269,7 +361,7 @@ def start_uart_threads(args, latest_cmd, latest_tof, stop):
     return ser, t_rx, t_send
 
 
-def start_rpicam_and_reader(cmd, latest, latest_cmd, latest_tof, detector, stop, args, decider, controller, csv_writer, csv_file):
+def start_rpicam_and_reader(cmd, latest, latest_cmd, latest_tof, detector, stop, args, decider, controller, csv_writer, csv_file, tof_diagnostics=None):
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -311,7 +403,8 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, latest_tof, detector, stop,
 
                 arr = np.frombuffer(jpeg, dtype=np.uint8)
                 frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                tof_info = (detector.evaluate(latest_tof.snapshot()) if args.tof_enable
+                tof_snapshot = latest_tof.snapshot() if args.tof_enable else None
+                tof_info = (detector.evaluate(tof_snapshot) if args.tof_enable
                             else {"state": "disabled", "age_ms": None, "obstacle": False})
 
                 if frame is None:
@@ -327,6 +420,8 @@ def start_rpicam_and_reader(cmd, latest, latest_cmd, latest_tof, detector, stop,
                 t_cmd, r_cmd, ctrl_info = controller.update(last_metrics, tof=tof_info)
                 latest_cmd.set(t_cmd, r_cmd)
                 last_ctrl = ctrl_info
+                if tof_diagnostics is not None:
+                    tof_diagnostics.observe(tof_snapshot, tof_info, t_cmd, r_cmd, ctrl_info["mode"])
 
                 if new_metrics is not None:
                     row = dict(new_metrics)
@@ -477,6 +572,8 @@ def main():
     # CSV logging
     ap.add_argument("--csv", default="/home/cosmo/cosmo/services/cosmo-vision/nav_logs/nav_frames.csv")
     ap.add_argument("--csv-mode", default="append", choices=["append", "overwrite"])
+    ap.add_argument("--tof-diag-csv", default=None,
+                    help="Optional transition-only ToF diagnostic CSV path")
 
     # UART to ESP32
     ap.add_argument("--uart-enable", action="store_true")
@@ -520,6 +617,8 @@ def main():
         ap.error("--cmd-stale-ms must be positive")
     if args.tof_enable and not args.uart_enable:
         ap.error("--tof-enable requires --uart-enable")
+    if args.tof_diag_csv and not args.tof_enable:
+        ap.error("--tof-diag-csv requires --tof-enable")
     if (args.tof_max_mm <= 0 or args.tof_floor_margin_mm < 0
             or args.tof_bottom_margin_mm < 0 or args.tof_min_zones < 2
             or args.tof_confirm_frames < 1 or args.tof_stale_ms <= 0
@@ -562,6 +661,12 @@ def main():
         "tof_center_near_rows_mask", "tof_center_missing_rows_mask",
     ]
     csv_file, csv_writer = ensure_csv(args.csv, args.csv_mode, fieldnames)
+    tof_diag_file = None
+    tof_diagnostics = None
+    if args.tof_diag_csv:
+        tof_diag_file, tof_diag_writer = ensure_csv(
+            args.tof_diag_csv, args.csv_mode, TofCoverageDiagnostics.FIELDS)
+        tof_diagnostics = TofCoverageDiagnostics(tof_diag_writer, tof_diag_file)
 
     hold = NavHold(
         hold_ms=args.hold_ms,
@@ -601,10 +706,10 @@ def main():
         tof_max_mm=args.tof_max_mm,
     )
 
-    start_uart_threads(args, latest_cmd, latest_tof, stop)
+    start_uart_threads(args, latest_cmd, latest_tof, stop, tof_diagnostics)
 
     cmd = build_rpicam_cmd(args)
-    proc = start_rpicam_and_reader(cmd, latest, latest_cmd, latest_tof, detector, stop, args, decider, controller, csv_writer, csv_file)
+    proc = start_rpicam_and_reader(cmd, latest, latest_cmd, latest_tof, detector, stop, args, decider, controller, csv_writer, csv_file, tof_diagnostics)
 
     def shutdown(*_ignored):
         stop.set()
@@ -617,6 +722,8 @@ def main():
 
     print(f"[nav] Open http://{args.host}:{args.port}/  (or your Pi IP)")
     print(f"[nav] CSV: {args.csv} (mode={args.csv_mode})")
+    if args.tof_diag_csv:
+        print(f"[nav] ToF diagnostic CSV: {args.tof_diag_csv}")
     if args.uart_enable:
         print(f"[nav] UART enabled: {args.uart_port} @ {args.uart_baud} (keepalive {args.uart_hz}Hz)")
         print("[nav] WARNING: motors may move. Keep it lifted or be ready to kill.")
@@ -667,6 +774,8 @@ def main():
             csv_file.close()
         except Exception:
             pass
+        if tof_diag_file is not None:
+            tof_diag_file.close()
 
     return 0
 

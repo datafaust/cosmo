@@ -89,3 +89,39 @@ def test_uart_sender_sends_stop_on_shutdown(monkeypatch):
     assert not send_thread.is_alive()
     assert writes == [b"DRV,0.14,0.00\n", b"STOP\n"]
     assert serial.closed
+
+
+def test_uart_diagnostic_records_only_emitted_command(monkeypatch):
+    stop = threading.Event()
+    emitted = []
+
+    class FakeSerial:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def read(self, _size):
+            return b""
+
+        def write(self, command):
+            if command.startswith(b"DRV,"):
+                stop.set()
+            return len(command)
+
+        def close(self):
+            pass
+
+    class Diagnostic:
+        def uart_sent(self, command):
+            emitted.append(command)
+
+    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=FakeSerial))
+    latest = nav.LatestCmd()
+    latest.set(0.0, 0.0)
+    args = SimpleNamespace(uart_enable=True, uart_port="fake", uart_baud=115200,
+                           uart_hz=100.0, cmd_stale_ms=400)
+    _, rx_thread, send_thread = nav.start_uart_threads(
+        args, latest, nav.LatestTof(), stop, Diagnostic()
+    )
+    send_thread.join(timeout=1)
+    rx_thread.join(timeout=1)
+    assert emitted == [b"DRV,0.00,0.00\n"]

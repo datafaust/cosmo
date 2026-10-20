@@ -1,3 +1,5 @@
+import csv
+import json
 from pathlib import Path
 import sys
 
@@ -8,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "archive" / "naviga
 
 from nav_controller_v1 import NavControllerV1  # noqa: E402
 from nav_decision_v2 import NavDecisionV2  # noqa: E402
+import navigation_prototype as nav  # noqa: E402
 from tof_obstacle import LatestTof, TofObstacle, parse_tof_line  # noqa: E402
 
 
@@ -204,6 +207,92 @@ def test_measured_floor_with_too_few_valid_center_returns_stays_invalid():
     assert info["center_valid"] == 7
     assert info["state"] == "invalid"
     assert info["reason"] == "insufficient_center_coverage"
+
+
+def test_coverage_diagnostics_capture_before_invalid_and_recovery(tmp_path):
+    path = tmp_path / "tof_events.csv"
+    csv_file, writer = nav.ensure_csv(str(path), "overwrite", nav.TofCoverageDiagnostics.FIELDS)
+    diagnostic = nav.TofCoverageDiagnostics(writer, csv_file)
+    detector = TofObstacle()
+    controller = NavControllerV1(tof_enable=True, escape_enable=False)
+    distances, statuses = floor_frame()
+
+    def observe(stamp, distances, statuses):
+        snapshot = reading(distances, statuses, stamp)
+        info = detector.evaluate(snapshot)
+        throttle, turn, ctrl = controller.update(drive_metrics(), tof=info)
+        diagnostic.observe(snapshot, info, throttle, turn, ctrl["mode"])
+        return info, throttle, turn
+
+    clear_info, clear_t, _ = observe(1, distances, statuses)
+    invalid_distances, invalid_statuses = distances.copy(), statuses.copy()
+    center = [row * 8 + col for row in range(8) for col in range(2, 6)]
+    for index in center[7:]:
+        invalid_statuses[index] = 0
+    invalid_statuses[center[7]] = 5
+    invalid_distances[center[7]] = 5000
+    invalid_statuses[center[8]] = 9
+    invalid_distances[center[8]] = 20
+    invalid_info, invalid_t, invalid_r = observe(2, invalid_distances, invalid_statuses)
+    diagnostic.uart_sent(b"DRV,0.00,0.00\n")
+    observe(2, invalid_distances, invalid_statuses)
+    observe(3, invalid_distances, invalid_statuses)
+    recovered_info, recovered_t, _ = observe(4, distances, statuses)
+    diagnostic.uart_sent(b"DRV,0.14,0.00\n")
+    csv_file.close()
+
+    with path.open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [row["event"] for row in rows] == [
+        "before", "coverage_invalid", "uart_sent", "recovered", "uart_sent"
+    ]
+    before, invalid, invalid_uart, recovered, recovered_uart = rows
+    assert [row["stamp"] for row in (before, invalid, recovered)] == ["1", "2", "4"]
+    assert all(row["mono_ms"] for row in rows)
+    assert invalid["tof_reason"] == "insufficient_center_coverage"
+    assert invalid["valid_zones"] == str(invalid_info["valid_zones"])
+    assert invalid["center_valid"] == str(invalid_info["center_valid"]) == "7"
+    assert [float(invalid["cmd_t"]), float(invalid["cmd_r"])] == [invalid_t, invalid_r] == [0.0, 0.0]
+    assert clear_info["state"] == recovered_info["state"] == "ready"
+    assert clear_t == recovered_t == controller.base_fwd
+    assert json.loads(before["center_zones"])[0] == [center[0], 5, distances[center[0]], 1]
+    zones = {zone[0]: zone for zone in json.loads(invalid["center_zones"])}
+    assert len(zones) == 32
+    assert zones[center[7]] == [center[7], 5, 5000, 0]
+    assert zones[center[8]] == [center[8], 9, 20, 0]
+    assert zones[center[9]] == [center[9], 0, distances[center[9]], 0]
+    assert invalid_uart["uart_command"] == "DRV,0.00,0.00"
+    assert recovered_uart["uart_command"] == "DRV,0.14,0.00"
+    assert recovered["center_valid"] == "32"
+
+
+def test_coverage_recovery_before_uart_send_does_not_claim_a_stop(tmp_path):
+    path = tmp_path / "tof_events.csv"
+    csv_file, writer = nav.ensure_csv(str(path), "overwrite", nav.TofCoverageDiagnostics.FIELDS)
+    diagnostic = nav.TofCoverageDiagnostics(writer, csv_file)
+    detector = TofObstacle()
+    distances, statuses = floor_frame()
+    first = reading(distances, statuses, 1)
+    diagnostic.observe(first, detector.evaluate(first), 0.14, 0.0, "drive")
+
+    invalid_statuses = statuses.copy()
+    for row in range(8):
+        for col in range(2, 6):
+            invalid_statuses[row * 8 + col] = 0
+    invalid = reading(distances, invalid_statuses, 2)
+    diagnostic.observe(invalid, detector.evaluate(invalid), 0.0, 0.0, "drive")
+    recovered = reading(distances, statuses, 3)
+    diagnostic.observe(recovered, detector.evaluate(recovered), 0.14, 0.0, "drive")
+    diagnostic.uart_sent(b"DRV,0.14,0.00\n")
+    csv_file.close()
+
+    with path.open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [row["event"] for row in rows] == [
+        "before", "coverage_invalid", "recovered", "uart_sent"
+    ]
+    assert rows[-1]["tof_reason"] == "clear"
+    assert rows[-1]["uart_command"] == "DRV,0.14,0.00"
 
 
 def test_clear_floor_including_close_bottom_row():
