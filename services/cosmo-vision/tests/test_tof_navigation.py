@@ -34,13 +34,13 @@ def lower_floor_frame():
     return distances, statuses
 
 
-def test_lower_row_floor_reports_exact_coverage_without_claiming_clear():
+def test_two_lower_floor_rows_permit_clear_with_valid_center():
     distances, statuses = lower_floor_frame()
     info = TofObstacle().evaluate(reading(distances, statuses, 1))
-    assert info["state"] == "invalid"
-    assert info["reason"] == "insufficient_floor_coverage"
+    assert info["state"] == "ready"
+    assert info["reason"] == "clear"
     assert info["floor_rows_valid"] == 2
-    assert info["floor_rows_required"] == 5
+    assert info["floor_rows_required"] == 2
     assert info["floor_rows_mask"] == 0b11000000
     assert info["floor_mm"] == 290
     assert info["corridor_mm"] == 290
@@ -54,7 +54,7 @@ def test_partial_floor_and_missing_center_return_have_distinct_diagnostics():
     distances, statuses = lower_floor_frame()
     statuses[2 * 8 + 3] = 0
     info = TofObstacle().evaluate(reading(distances, statuses, 1))
-    assert info["reason"] == "insufficient_floor_coverage"
+    assert info["reason"] == "clear"
     assert info["center_valid"] == 31
     assert info["center_missing_rows_mask"] == 1 << 2
     assert info["floor_mm"] == 290
@@ -62,6 +62,83 @@ def test_partial_floor_and_missing_center_return_have_distinct_diagnostics():
     info = TofObstacle().evaluate(reading(distances, statuses, 2))
     assert info["center_near"] == 7
     assert info["center_missing"] == 2
+
+
+def measured_floor_frame():
+    # Three lower rows see side floor; upper central returns are mostly missing.
+    distances = [1150] * 64
+    statuses = [0] * 64
+    for row in (5, 6, 7):
+        for col in (0, 1, 6, 7):
+            distances[row * 8 + col] = 290
+            statuses[row * 8 + col] = 5
+    for row, cols in ((5, (2, 3, 4)), (6, (2, 3, 4, 5)),
+                      (7, (2, 3, 4, 5))):
+        for col in cols:
+            distances[row * 8 + col] = 295 if row == 7 else 1150
+            statuses[row * 8 + col] = 5
+    return distances, statuses
+
+
+def test_measured_floor_geometry_is_clear_with_missing_upper_returns():
+    distances, statuses = measured_floor_frame()
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["state"] == "ready"
+    assert info["reason"] == "clear"
+    assert info["floor_rows_valid"] == 3
+    assert info["floor_rows_mask"] == 0b11100000
+    assert info["center_valid"] == 11
+    assert info["center_near"] == 4
+    assert info["center_near_rows_mask"] == 1 << 7
+    assert info["center_missing_rows_mask"] == 0b00111111
+    assert not info["candidate"]
+
+    # Losing one referenced floor row still leaves enough measured coverage.
+    for col in (0, 1, 6, 7):
+        statuses[5 * 8 + col] = 0
+    info = TofObstacle().evaluate(reading(distances, statuses, 2))
+    assert info["state"] == "ready"
+    assert info["floor_rows_valid"] == 2
+
+
+def test_measured_floor_small_bottom_obstacle_confirms():
+    distances, statuses = measured_floor_frame()
+    distances[7 * 8 + 3] = distances[7 * 8 + 4] = 190
+    detector = TofObstacle()
+    first = detector.evaluate(reading(distances, statuses, 1))
+    assert first["state"] == "ready"
+    assert first["candidate"] and not first["obstacle"]
+    assert first["nearest_mm"] == 190
+    assert detector.evaluate(reading(distances, statuses, 2))["obstacle"]
+
+
+def test_measured_floor_near_return_without_same_row_reference_is_invalid():
+    distances, statuses = measured_floor_frame()
+    for col in (0, 1, 6, 7):
+        statuses[7 * 8 + col] = 0
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["state"] == "invalid"
+    assert info["reason"] == "unreferenced_near_return"
+
+
+def test_one_floor_row_with_missing_center_returns_stays_invalid():
+    distances, statuses = measured_floor_frame()
+    for row in (5, 6):
+        for col in (0, 1, 6, 7):
+            statuses[row * 8 + col] = 0
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["state"] == "invalid"
+    assert info["reason"] == "insufficient_floor_coverage"
+
+
+def test_measured_floor_with_too_few_valid_center_returns_stays_invalid():
+    distances, statuses = measured_floor_frame()
+    for col in (2, 3, 4, 5):
+        statuses[6 * 8 + col] = 0
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["center_valid"] == 7
+    assert info["state"] == "invalid"
+    assert info["reason"] == "insufficient_center_coverage"
 
 
 def test_clear_floor_including_close_bottom_row():
