@@ -142,9 +142,22 @@ class TofObstacle:
                 ):
                     cells.add((row, col))
 
+        result["floor_mm"] = min(floors) if floors else None
         if len(floors) < 5:
-            result["state"] = "invalid"
-            self._streak = 0
+            # A floor reference is only needed to judge nearby returns. With
+            # every central zone valid and beyond detection range, the corridor
+            # is clear even when the sensor cannot see the floor at its sides.
+            if all(
+                valid(r * 8 + c) and distances[r * 8 + c] > self.max_mm
+                for r in range(8)
+                for c in range(2, 6)
+            ):
+                self._streak = 0
+                self._last_stamp = stamp
+                result["state"] = "ready"
+            else:
+                result["state"] = "invalid"
+                self._streak = 0
             return result
 
         # Require adjacent zones, with status 6/9 contributing half a zone.
@@ -169,7 +182,6 @@ class TofObstacle:
                 result["cluster_zones"] = max(result["cluster_zones"], len(cluster))
                 distance = min(distances[r * 8 + c] for r, c in cluster)
                 result["nearest_mm"] = min(result["nearest_mm"] or distance, distance)
-        result["floor_mm"] = min(floors) if floors else None
         if stamp != self._last_stamp:
             self._streak = self._streak + 1 if result["candidate"] else 0
             self._last_stamp = stamp

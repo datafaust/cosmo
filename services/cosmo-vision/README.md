@@ -233,6 +233,11 @@ and `--tof-stale-ms` (500) sets the maximum Pi-side frame age.
 `--tof-escape-cooldown-ms` (900) limits repeat escapes. Distances are in mm and
 times in ms. These defaults are conservative starting points, not calibrated
 floor distances; validate them on the robot before relying on ToF navigation.
+When side zones cannot establish a floor reference, a fresh frame can still
+permit forward motion if all 32 central zones have valid returns beyond
+`--tof-max-mm`. A nearby or missing central return without enough floor data
+remains invalid and stops forward motion. The classifier assumes array row 8
+points toward the floor; verify this against the sensor's physical mounting.
 
 ---
 
