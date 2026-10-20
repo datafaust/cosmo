@@ -598,6 +598,7 @@ def main():
 
         tof_enable=args.tof_enable,
         tof_escape_cooldown_ms=args.tof_escape_cooldown_ms,
+        tof_max_mm=args.tof_max_mm,
     )
 
     start_uart_threads(args, latest_cmd, latest_tof, stop)

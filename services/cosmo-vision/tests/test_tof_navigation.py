@@ -380,3 +380,153 @@ def test_camera_decision_and_turn_still_work():
     assert metrics["status"] == "ok"
     assert metrics["best_zone"] in ("L", "C", "R")
     assert NavControllerV1(tof_enable=False).update(metrics)[0] > 0
+
+
+def drive_metrics():
+    return {"status": "ok", "best_open": 0.8, "confidence": 0.5,
+            "turn_bias": 0.0, "best_zone": "C"}
+
+
+def near_return_info(distance=150, max_mm=350):
+    distances = [distance + 5 if col in (0, 1, 6, 7) else distance
+                 for row in range(8) for col in range(8)]
+    return TofObstacle(max_mm=max_mm).evaluate(reading(distances, [5] * 64, 1))
+
+
+def timed_controller(**kwargs):
+    controller = NavControllerV1(tof_enable=True, escape_enable=True, **kwargs)
+    clock = [0.0]
+    controller._now = lambda: clock[0]
+    return controller, clock
+
+
+def test_unreferenced_near_return_waits_then_enters_existing_escape():
+    controller, clock = timed_controller()
+    near = near_return_info()
+    assert near["state"] == "invalid"
+    assert near["reason"] == "unreferenced_near_return"
+    assert near["center_near"] > 0 and near["corridor_mm"] <= 350
+
+    for at in (0.0, 0.49):
+        clock[0] = at
+        throttle, turn, info = controller.update(drive_metrics(), tof=near)
+        assert (throttle, turn, info["mode"], info["reason"]) == (
+            0.0, 0.0, "drive", "tof_unavailable"
+        )
+
+    clock[0] = 0.51
+    throttle, turn, info = controller.update(drive_metrics(), tof=near)
+    assert (throttle, turn, info["mode"], info["reason"]) == (
+        controller.escape_back_t, 0.0, "escape_back", "tof_unreferenced_near_escape"
+    )
+    clock[0] = 0.6
+    throttle, _, info = controller.update(drive_metrics(), tof=near)
+    assert throttle == controller.escape_back_t
+    assert info["reason"] == "tof_unreferenced_near_escape"
+    clock[0] = 0.87
+    controller.update(drive_metrics(), tof=near)
+    clock[0] = 0.88
+    throttle, turn, info = controller.update(drive_metrics(), tof=near)
+    assert throttle == 0.0 and turn == controller._escape_dir * controller.escape_turn
+    assert info["mode"] == "escape_turn"
+    assert info["reason"] == "tof_unreferenced_near_escape"
+
+
+@pytest.mark.parametrize("interrupt", [
+    {"state": "ready", "reason": "clear", "candidate": False},
+    {"state": "invalid", "reason": "incomplete_distant_corridor"},
+    {"state": "invalid", "reason": "insufficient_valid_zones"},
+])
+def test_unreferenced_near_return_persistence_resets(interrupt):
+    controller, clock = timed_controller()
+    near = near_return_info()
+    controller.update(drive_metrics(), tof=near)
+    clock[0] = 0.3
+    controller.update(drive_metrics(), tof=interrupt)
+    clock[0] = 0.6
+    assert controller.update(drive_metrics(), tof=near)[2]["mode"] == "drive"
+    clock[0] = 1.09
+    assert controller.update(drive_metrics(), tof=near)[2]["mode"] == "drive"
+    clock[0] = 1.11
+    assert controller.update(drive_metrics(), tof=near)[2]["mode"] == "escape_back"
+
+
+@pytest.mark.parametrize("tof", [
+    None,
+    {"state": "unavailable", "reason": "missing_frame"},
+    {"state": "stale", "reason": "stale_frame"},
+    {"state": "invalid", "reason": "malformed_frame"},
+    {"state": "invalid", "reason": "unreferenced_near_return", "center_near": 1},
+    {"state": "invalid", "reason": "unreferenced_near_return",
+     "center_near": 0, "corridor_mm": 100},
+    {"state": "invalid", "reason": "unreferenced_near_return",
+     "center_near": 1, "corridor_mm": 400},
+    {"state": "invalid", "reason": "incomplete_distant_corridor",
+     "center_near": 1, "corridor_mm": 100},
+    {"state": "invalid", "reason": "insufficient_valid_zones",
+     "center_near": 1, "corridor_mm": 100},
+    {"state": "invalid", "reason": "insufficient_center_coverage",
+     "center_near": 1, "corridor_mm": 100},
+])
+def test_other_tof_conditions_remain_stopped_without_escape(tof):
+    controller, clock = timed_controller()
+    for at in (0.0, 0.6, 1.2):
+        clock[0] = at
+        throttle, turn, info = controller.update(drive_metrics(), tof=tof)
+        assert throttle == turn == 0.0
+        assert info["mode"] == "drive"
+
+
+def test_unreferenced_near_escape_requires_both_feature_flags_and_forward_intent():
+    near = near_return_info()
+    for options in ({"escape_enable": False, "tof_enable": True},
+                    {"escape_enable": True, "tof_enable": False}):
+        controller = NavControllerV1(**options)
+        controller._now = lambda: 1.0
+        controller.update(drive_metrics(), tof=near)
+        throttle, _, info = controller.update(drive_metrics(), tof=near)
+        assert info["mode"] == "drive"
+        assert throttle == (0.0 if options["tof_enable"] else controller.base_fwd)
+
+    controller, clock = timed_controller()
+    blocked = {**drive_metrics(), "best_open": 0.0}
+    controller.update(blocked, tof=near)
+    clock[0] = 1.0
+    assert controller.update(drive_metrics(), tof=near)[2]["mode"] == "drive"
+
+
+def test_unreferenced_near_escape_uses_configured_max_distance():
+    controller, clock = timed_controller(tof_max_mm=100)
+    near = near_return_info(distance=150)
+    controller.update(drive_metrics(), tof=near)
+    clock[0] = 0.6
+    assert controller.update(drive_metrics(), tof=near)[2]["mode"] == "drive"
+
+
+def test_unreferenced_near_escape_respects_tof_cooldown():
+    controller, clock = timed_controller(tof_escape_cooldown_ms=2000)
+    near = near_return_info()
+    controller.update(drive_metrics(), tof=near)
+    clock[0] = 0.51
+    assert controller.update(drive_metrics(), tof=near)[2]["mode"] == "escape_back"
+    clock[0] = 0.87
+    controller.update(drive_metrics(), tof=near)
+    clock[0] = 1.33
+    controller.update(drive_metrics(), tof=near)
+    clock[0] = 1.34
+    assert controller.update(drive_metrics(), tof=near)[2]["mode"] == "drive"
+    clock[0] = 1.9
+    assert controller.update(drive_metrics(), tof=near)[2]["mode"] == "drive"
+    clock[0] = 2.52
+    assert controller.update(drive_metrics(), tof=near)[2]["mode"] == "escape_back"
+
+
+def test_existing_confirmed_obstacle_and_camera_escape_still_enter():
+    obstacle = {"state": "ready", "candidate": True, "obstacle": True}
+    controller, _ = timed_controller()
+    assert controller.update(drive_metrics(), tof=obstacle)[2]["reason"] == (
+        "enter_escape_tof"
+    )
+    camera_controller, _ = timed_controller(blocked_streak_n=1)
+    blocked = {**drive_metrics(), "status": "blocked"}
+    assert camera_controller.update(blocked)[2]["reason"] == "enter_escape_vision"
