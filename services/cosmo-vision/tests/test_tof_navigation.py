@@ -226,6 +226,8 @@ def test_coverage_diagnostics_capture_before_invalid_and_recovery(tmp_path):
 
     clear_info, clear_t, _ = observe(1, distances, statuses)
     invalid_distances, invalid_statuses = distances.copy(), statuses.copy()
+    invalid_statuses[0] = 255
+    invalid_distances[0] = 123
     center = [row * 8 + col for row in range(8) for col in range(2, 6)]
     for index in center[7:]:
         invalid_statuses[index] = 0
@@ -261,6 +263,15 @@ def test_coverage_diagnostics_capture_before_invalid_and_recovery(tmp_path):
     assert zones[center[7]] == [center[7], 5, 5000, 0]
     assert zones[center[8]] == [center[8], 9, 20, 0]
     assert zones[center[9]] == [center[9], 0, distances[center[9]], 0]
+    grid = json.loads(invalid["grid_zones"])
+    assert len(grid) == 64
+    assert [zone[0] for zone in grid] == list(range(64))
+    assert grid[0] == [0, 255, 123, 0]
+    assert grid[6] == [6, 5, distances[6], 1]
+    assert [grid[index] for index in center] == list(zones.values())
+    assert len(json.loads(before["grid_zones"])) == 64
+    assert len(json.loads(recovered["grid_zones"])) == 64
+    assert invalid_uart["grid_zones"] == recovered_uart["grid_zones"] == ""
     assert invalid_uart["uart_command"] == "DRV,0.00,0.00"
     assert recovered_uart["uart_command"] == "DRV,0.14,0.00"
     assert recovered["center_valid"] == "32"

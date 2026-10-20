@@ -120,12 +120,12 @@ def ensure_csv(csv_path, mode, fieldnames):
 
 
 class TofCoverageDiagnostics:
-    """Write only center-coverage transitions to an optional CSV."""
+    """Write center-coverage transitions with full sensor frames to an optional CSV."""
 
     FIELDS = (
         "event", "mono_ms", "episode", "stamp", "age_ms", "tof_state",
         "tof_reason", "valid_zones", "center_valid", "cmd_t", "cmd_r",
-        "mode", "center_zones", "uart_command",
+        "mode", "center_zones", "grid_zones", "uart_command",
     )
 
     def __init__(self, writer, csv_file):
@@ -141,21 +141,27 @@ class TofCoverageDiagnostics:
 
     def _record(self, event, snapshot, info, throttle, turn, mode, mono_ms):
         frame, age_ms, stamp = snapshot
-        zones = ""
+        center_zones = ""
+        grid_zones = ""
         if frame is not None and len(frame[0]) == len(frame[1]) == 64:
             distances, statuses = frame
             # Keep this predicate identical to TofObstacle.evaluate().
-            zones = json.dumps([
+            zones = [
                 [i, statuses[i], distances[i],
                  int(statuses[i] in (5, 6, 9) and 30 <= distances[i] <= 4000)]
-                for row in range(8) for i in range(row * 8 + 2, row * 8 + 6)
-            ], separators=(",", ":"))
+                for i in range(64)
+            ]
+            center_zones = json.dumps(
+                [zone for zone in zones if 2 <= zone[0] % 8 <= 5],
+                separators=(",", ":"))
+            grid_zones = json.dumps(zones, separators=(",", ":"))
         row = {
             "event": event, "mono_ms": mono_ms, "episode": self.episode,
             "stamp": stamp, "age_ms": age_ms, "tof_state": info.get("state"),
             "tof_reason": info.get("reason"), "valid_zones": info.get("valid_zones"),
             "center_valid": info.get("center_valid"), "cmd_t": throttle,
-            "cmd_r": turn, "mode": mode, "center_zones": zones,
+            "cmd_r": turn, "mode": mode, "center_zones": center_zones,
+            "grid_zones": grid_zones,
         }
         try:
             self.writer.writerow(row)
@@ -195,7 +201,8 @@ class TofCoverageDiagnostics:
         with self.lock:
             if self.pending_uart is None:
                 return
-            row = {key: value for key, value in self.pending_uart.items() if key != "center_zones"}
+            row = {key: value for key, value in self.pending_uart.items()
+                   if key not in ("center_zones", "grid_zones")}
             row["event"] = "uart_sent"
             row["mono_ms"] = int(time.monotonic() * 1000)
             row["uart_command"] = command.decode("ascii").strip()
