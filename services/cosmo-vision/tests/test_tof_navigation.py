@@ -101,6 +101,31 @@ def test_measured_floor_geometry_is_clear_with_missing_upper_returns():
     assert info["floor_rows_valid"] == 2
 
 
+def test_normal_lower_floor_gradient_remains_clear():
+    distances, statuses = measured_floor_frame()
+    for row, floor in ((5, 300), (6, 285), (7, 275)):
+        for col in range(8):
+            if statuses[row * 8 + col] in (5, 6, 9):
+                distances[row * 8 + col] = floor
+    info = TofObstacle().evaluate(reading(distances, statuses, 1))
+    assert info["state"] == "ready"
+    assert info["reason"] == "clear"
+    assert info["floor_mm"] == 275
+    assert info["floor_rows_valid"] == 3
+
+
+@pytest.mark.parametrize("distance", [235, 150, 75, 32])
+def test_close_object_filling_view_cannot_be_its_own_floor(distance):
+    distances = [distance + 5 if col in (0, 1, 6, 7) else distance
+                 for row in range(8) for col in range(8)]
+    info = TofObstacle().evaluate(reading(distances, [5] * 64, 1))
+    assert info["state"] == "invalid"
+    assert info["reason"] == "unreferenced_near_return"
+    assert info["corridor_mm"] == distance
+    assert info["floor_rows_mask"] == 255
+    assert info["floor_mm"] is None
+
+
 def test_measured_floor_small_bottom_obstacle_confirms():
     distances, statuses = measured_floor_frame()
     distances[7 * 8 + 3] = distances[7 * 8 + 4] = 190
@@ -110,6 +135,46 @@ def test_measured_floor_small_bottom_obstacle_confirms():
     assert first["candidate"] and not first["obstacle"]
     assert first["nearest_mm"] == 190
     assert detector.evaluate(reading(distances, statuses, 2))["obstacle"]
+
+
+def test_confirmed_obstacle_needs_two_distinct_clear_frames_to_release():
+    distances, statuses = floor_frame()
+    blocked = distances.copy()
+    blocked[3 * 8 + 3] = blocked[3 * 8 + 4] = 300
+    detector = TofObstacle()
+    assert detector.evaluate(reading(blocked, statuses, 1))["candidate"]
+    assert detector.evaluate(reading(blocked, statuses, 2))["obstacle"]
+
+    first_clear = detector.evaluate(reading(distances, statuses, 3))
+    assert first_clear["state"] == "ready"
+    assert first_clear["obstacle"] and first_clear["candidate"]
+    assert first_clear["reason"] == "obstacle"
+    metrics = {"status": "ok", "best_open": 0.8, "confidence": 0.5,
+               "turn_bias": 0.0, "best_zone": "C"}
+    assert NavControllerV1(tof_enable=True, escape_enable=False).update(
+        metrics, tof=first_clear
+    )[0] == 0.0
+    assert detector.evaluate(reading(distances, statuses, 3))["obstacle"]
+
+    clear = detector.evaluate(reading(distances, statuses, 4))
+    assert clear["reason"] == "clear"
+    assert not clear["candidate"] and not clear["obstacle"]
+    assert NavControllerV1(tof_enable=True, escape_enable=False).update(
+        metrics, tof=clear
+    )[0] > 0
+
+
+def test_invalid_frame_interrupts_obstacle_release_streak():
+    distances, statuses = floor_frame()
+    blocked = distances.copy()
+    blocked[3 * 8 + 3] = blocked[3 * 8 + 4] = 300
+    detector = TofObstacle()
+    detector.evaluate(reading(blocked, statuses, 1))
+    assert detector.evaluate(reading(blocked, statuses, 2))["obstacle"]
+    assert detector.evaluate(reading(distances, statuses, 3))["obstacle"]
+    assert detector.evaluate(reading([0] * 64, [0] * 64, 4))["state"] == "invalid"
+    assert detector.evaluate(reading(distances, statuses, 5))["obstacle"]
+    assert detector.evaluate(reading(distances, statuses, 6))["reason"] == "clear"
 
 
 def test_measured_floor_near_return_without_same_row_reference_is_invalid():
