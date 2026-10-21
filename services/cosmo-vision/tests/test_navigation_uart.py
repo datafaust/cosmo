@@ -3,10 +3,48 @@ from types import SimpleNamespace
 import sys
 import threading
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "archive" / "navigation"))
 
 from nav_controller_v1 import NavControllerV1  # noqa: E402
 import navigation_prototype as nav  # noqa: E402
+
+
+@pytest.mark.parametrize("args", [
+    ["--escape-enable", "--escape-back-t", "-0.5"],
+    ["--escape-enable"],
+    ["--escape-back-t", "0.5"],
+    [],
+])
+def test_escape_throttle_valid_cli_reaches_startup(monkeypatch, args):
+    class StartupReached(Exception):
+        pass
+
+    def stop_startup():
+        raise StartupReached
+
+    monkeypatch.setattr(sys, "argv", ["navigation_prototype.py", *args])
+    monkeypatch.setattr(nav, "LatestFrame", stop_startup)
+    with pytest.raises(StartupReached):
+        nav.main()
+
+
+@pytest.mark.parametrize("throttle", ["0", "0.5"])
+def test_escape_throttle_rejects_nonnegative_cli(
+    monkeypatch, capsys, throttle
+):
+    monkeypatch.setattr(sys, "argv", [
+        "navigation_prototype.py", "--escape-enable", "--escape-back-t",
+        throttle,
+    ])
+    with pytest.raises(SystemExit) as exc:
+        nav.main()
+    assert exc.value.code == 2
+    assert (
+        "--escape-back-t must be negative when --escape-enable is set"
+        in capsys.readouterr().err
+    )
 
 
 def test_controller_commands_stay_normalized_and_match_v5_turn_direction():

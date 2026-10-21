@@ -632,10 +632,14 @@ def main():
 
     # Escape (vision + optional ToF)
     ap.add_argument("--escape-enable", action="store_true")
-    ap.add_argument("--escape-back-t", type=float, default=-0.16)
-    ap.add_argument("--escape-back-s", type=float, default=0.35)
-    ap.add_argument("--escape-turn", type=float, default=0.55)
-    ap.add_argument("--escape-turn-s", type=float, default=0.45)
+    ap.add_argument("--escape-back-t", type=float, default=-0.16,
+                    help="Reverse throttle (negative value)")
+    ap.add_argument("--escape-back-s", type=float, default=0.35,
+                    help="Backing duration in seconds")
+    ap.add_argument("--escape-turn", type=float, default=0.55,
+                    help="Turning command magnitude")
+    ap.add_argument("--escape-turn-s", type=float, default=0.45,
+                    help="Turning duration in seconds")
     ap.add_argument("--escape-turn-dir", default="auto", choices=["auto", "left", "right"])
 
     # ToF is opt-in while thresholds are validated on the robot.
@@ -655,6 +659,11 @@ def main():
     args = ap.parse_args()
     if args.cmd_stale_ms <= 0:
         ap.error("--cmd-stale-ms must be positive")
+    if args.escape_enable and not args.escape_back_t < 0:
+        ap.error(
+            "--escape-back-t must be negative when --escape-enable is set "
+            "(reverse throttle)"
+        )
     if args.tof_enable and not args.uart_enable:
         ap.error("--tof-enable requires --uart-enable")
     if args.tof_diag_csv and not args.tof_enable:
