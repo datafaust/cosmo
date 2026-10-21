@@ -660,6 +660,38 @@ def timed_controller(**kwargs):
     return controller, clock
 
 
+@pytest.mark.parametrize("turn_dir, best_zone, expected_turn", [
+    ("left", "C", -0.60), ("right", "C", 0.60),
+    ("auto", "L", 0.60), ("auto", "R", -0.60),
+])
+@pytest.mark.parametrize("finish_tof, expected_throttle", [
+    ({"state": "invalid", "reason": "malformed_frame"}, 0.0),
+    ({"state": "ready", "candidate": False}, 0.14),
+])
+def test_escape_phase_deadlines_match_commands(
+    turn_dir, best_zone, expected_turn, finish_tof, expected_throttle
+):
+    controller, clock = timed_controller(
+        escape_back_t=-0.25, escape_back_s=0.40,
+        escape_turn=0.60, escape_turn_s=0.40, escape_turn_dir=turn_dir,
+    )
+    obstacle = {"state": "ready", "candidate": True, "obstacle": True}
+
+    def command_at(at, tof):
+        clock[0] = at
+        throttle, turn, info = controller.update(
+            {**drive_metrics(), "best_zone": best_zone}, tof=tof
+        )
+        assert (info["cmd_t"], info["cmd_r"]) == (throttle, turn)
+        return throttle, turn, info["mode"]
+
+    assert command_at(0.0, obstacle) == (-0.25, 0.0, "escape_back")
+    assert command_at(0.39, finish_tof) == (-0.25, 0.0, "escape_back")
+    assert command_at(0.40, finish_tof) == (0.0, expected_turn, "escape_turn")
+    assert command_at(0.79, finish_tof) == (0.0, expected_turn, "escape_turn")
+    assert command_at(0.80, finish_tof) == (expected_throttle, 0.0, "drive")
+
+
 def test_unreferenced_near_return_waits_then_enters_existing_escape():
     controller, clock = timed_controller()
     near = near_return_info()

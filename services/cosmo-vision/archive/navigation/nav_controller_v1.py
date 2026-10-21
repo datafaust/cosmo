@@ -115,21 +115,21 @@ class NavControllerV1:
             if now >= self._escape_until:
                 self.mode = self.MODE_ESC_TURN
                 self._escape_until = now + self.escape_turn_s
-
-            self.cmd_t = self.escape_back_t
-            self.cmd_r = 0.0
-            self.reason = self._escape_reason or "escape_back"
-            return self.cmd_t, self.cmd_r, self._info(metrics, tof)
+            else:
+                self.cmd_t = self.escape_back_t
+                self.cmd_r = 0.0
+                self.reason = self._escape_reason or "escape_back"
+                return self.cmd_t, self.cmd_r, self._info(metrics, tof)
 
         if self.mode == self.MODE_ESC_TURN:
             if now >= self._escape_until:
                 self.mode = self.MODE_DRIVE
                 self._blocked_streak = 0
-
-            self.cmd_t = 0.0
-            self.cmd_r = float(self._escape_dir) * float(self.escape_turn)
-            self.reason = self._escape_reason or "escape_turn"
-            return self.cmd_t, self.cmd_r, self._info(metrics, tof)
+            else:
+                self.cmd_t = 0.0
+                self.cmd_r = float(self._escape_dir) * float(self.escape_turn)
+                self.reason = self._escape_reason or "escape_turn"
+                return self.cmd_t, self.cmd_r, self._info(metrics, tof)
 
         # --- MODE_DRIVE ---
         if metrics is None:
