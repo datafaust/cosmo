@@ -1,0 +1,87 @@
+[
+  {
+    "id": "cosmo_motor_tests_chunk_0",
+    "text": "Cosmo v5 - Encoder & Motor Characterization Test Summary\n\nBench and floor testing | October 2026",
+    "metadata": {
+      "document_id": "cosmo_motor_tests",
+      "section": null,
+      "source_block_ids": [
+        "cosmo_motor_tests_block_0",
+        "cosmo_motor_tests_block_1"
+      ]
+    }
+  },
+  {
+    "id": "cosmo_motor_tests_chunk_1",
+    "text": "1. Test Baseline\n\nCurrent firmware: cosmo_v5. Encoder telemetry was integrated as read-only data; encoder measurements do not yet influence motor PWM. Motor trim was reset to leftGain=1.00, rightGain=1.00, turnTrim=0.00. Sonar was disabled for the motor-curve tests after it was shown to interfere with forward motion; with sonar disabled, the web speed slider and forward commands behaved normally.\n\nItem | Left | Right | Notes\nEncoder GPIOs | A=13, B=14 | A=18, B=23 | A interrupt on CHANGE; B read for direction\nWorking calibration | ~1380 counts/rev | ~1380 counts/rev | 2x quadrature method\nNormalized forward sign | + | + | Right encoder sign corrected in telemetry\nPhysical motor channel | Driver B / 32,33 | Driver A / 25,26 | Known-good cosmo_v5 mapping",
+    "metadata": {
+      "document_id": "cosmo_motor_tests",
+      "section": "1. Test Baseline",
+      "source_block_ids": [
+        "cosmo_motor_tests_block_2",
+        "cosmo_motor_tests_block_3",
+        "cosmo_motor_tests_block_4"
+      ]
+    }
+  },
+  {
+    "id": "cosmo_motor_tests_chunk_2",
+    "text": "2. In-Air Validation\n\nThe airborne tests verified encoder sign conventions, channel assignment, and left/right agreement without floor load. Counts below are cumulative deltas for each maneuver; small differences are expected from button timing and acceleration/deceleration.\n\nManeuver | Left delta | Right delta | Result\nLeft pivot | -3636 | +3658 | ~0.6% magnitude difference; correct -/+ signs\nRight pivot | +3498 | -3481 | ~0.5% magnitude difference; correct +/- signs\nForward | +2775 | +2788 | ~0.5% difference; both positive\nReverse (earlier check) | -1185 | -1225 | Both negative; direction normalization confirmed\n\nAirborne conclusion: both encoder channels, direction handling, cumulative counts, counts/sec, and RPM calculations behaved correctly.\n\nThe two motors are very closely matched when unloaded; most air-test magnitude differences were roughly 0.5-3%.",
+    "metadata": {
+      "document_id": "cosmo_motor_tests",
+      "section": "2. In-Air Validation",
+      "source_block_ids": [
+        "cosmo_motor_tests_block_5",
+        "cosmo_motor_tests_block_6",
+        "cosmo_motor_tests_block_7",
+        "cosmo_motor_tests_block_8",
+        "cosmo_motor_tests_block_9"
+      ]
+    }
+  },
+  {
+    "id": "cosmo_motor_tests_chunk_3",
+    "text": "3. Vinyl Floor - Loaded Motor Curve\n\nOn vinyl, 25% command was below the practical loaded breakaway threshold. 40% and above produced useful motion. The sequential 40-90% log did not embed the slider value in each sample, so the RPM figures below are approximate run-level values assigned by test order, not exact calibrated endpoints.\n\nCommand | Observed behavior | Approx. RPM region | Notes\n25% | No reliable chassis motion | ~0 | Only tiny encoder movement/twitch\n40% | Starts and drives | ~50-63 | Breakaway now achieved\n50% | Stable motion | ~84-93 | Right side occasionally slightly faster\n60% | Stable motion | ~99-107 | Both sides track reasonably well\n70% | Stable motion | ~111-128 | Good left/right agreement\n80% | Stable motion | ~120-139 | Good left/right agreement\n90% | Strong motion | ~139-146 | Very close left/right RPM\n\nEarlier clean floor runs also showed about 6416 left vs 6658 right counts at 50% (~3.8% more right-wheel rotation), and about 9022 left vs 9133 right counts at 75% (~1.2% difference). This supports keeping the open-loop gains neutral at 1.00/1.00 rather than restoring the previous fixed 0.90 left trim.",
+    "metadata": {
+      "document_id": "cosmo_motor_tests",
+      "section": "3. Vinyl Floor - Loaded Motor Curve",
+      "source_block_ids": [
+        "cosmo_motor_tests_block_10",
+        "cosmo_motor_tests_block_11",
+        "cosmo_motor_tests_block_12",
+        "cosmo_motor_tests_block_13"
+      ]
+    }
+  },
+  {
+    "id": "cosmo_motor_tests_chunk_4",
+    "text": "4. Carpet - High Load / Breakaway Test\n\nA second test was run on carpet in roughly 5-7% command increments up to 100%. The robot did not achieve sustained chassis motion until approximately 75%. Below that point, the encoders mostly showed zero or very small 0-5 RPM twitches. Once the drivetrain broke free, sustained wheel speeds appeared, but the carpet imposed much more load than vinyl.\n\nObservation | Approx. value | Interpretation\nBreakaway threshold | ~75% command | Much higher static/rolling resistance than vinyl\nFirst sustained motion | ~60-77 RPM observed | Robot finally translates instead of only twitching\n100% run | ~99-102 RPM steady peak | Far below vinyl high-speed result\nLeft/right agreement at high load | Generally close once moving | Encoders remain reliable under load",
+    "metadata": {
+      "document_id": "cosmo_motor_tests",
+      "section": "4. Carpet - High Load / Breakaway Test",
+      "source_block_ids": [
+        "cosmo_motor_tests_block_14",
+        "cosmo_motor_tests_block_15",
+        "cosmo_motor_tests_block_16"
+      ]
+    }
+  },
+  {
+    "id": "cosmo_motor_tests_chunk_5",
+    "text": "5. Key Findings / Future Troubleshooting\n\nSurface load strongly affects usable PWM: vinyl starts around 40%, while this carpet required roughly 75% to break free.\n\nMaximum loaded speed is also surface-dependent: about 145 RPM near 90% on vinyl versus about 100 RPM at 100% on carpet.\n\nThe encoder system is now validated in air and under light/high drivetrain load. It is suitable for the next closed-loop speed-control phase.\n\nA fixed throttle-to-RPM mapping will not be reliable across surfaces. Closed-loop wheel-speed control should use encoder feedback and will likely benefit from a minimum-drive/feed-forward term or startup boost in addition to PID.\n\nDo not hold the motors stalled for long periods during testing; stalled DC motors can draw high current.\n\nSonar behavior is a separate issue: with sonar enabled, forward commands could be suppressed while reverse remained available. Disabling sonar restored normal forward control, indicating the earlier slider symptom was not primarily a web UI problem.\n\nFor future odometry, remember that encoders measure wheel rotation, not true ground displacement; slip on vinyl and carpet deformation can create distance error even when RPM telemetry is correct.",
+    "metadata": {
+      "document_id": "cosmo_motor_tests",
+      "section": "5. Key Findings / Future Troubleshooting",
+      "source_block_ids": [
+        "cosmo_motor_tests_block_17",
+        "cosmo_motor_tests_block_18",
+        "cosmo_motor_tests_block_19",
+        "cosmo_motor_tests_block_20",
+        "cosmo_motor_tests_block_21",
+        "cosmo_motor_tests_block_22",
+        "cosmo_motor_tests_block_23",
+        "cosmo_motor_tests_block_24"
+      ]
+    }
+  }
+]
